@@ -5,7 +5,7 @@ import {
 	type Theme,
 } from "@earendil-works/pi-coding-agent";
 import type { Component, KeybindingsManager, TUI } from "@earendil-works/pi-tui";
-import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 /** ~4 chars per token, the classic heuristic pi itself uses for estimates. */
 const CHARS_PER_TOKEN = 4;
@@ -416,43 +416,61 @@ export default function (pi: ExtensionAPI) {
 			await ctx.ui.custom<string | null>(
 				(tui: TUI, theme: Theme, keybindings: KeybindingsManager, done) => {
 					let scroll = 0;
+					let cachedWidth: number | undefined;
+					let cachedLines: string[] | undefined;
 
 					const terminal = (tui as unknown as { terminal?: { rows?: number } }).terminal;
 					const maxLines = () => Math.max(10, (terminal?.rows ?? 24) - 2);
 
-					let current: string[] = [];
+					const invalidate = () => {
+						cachedWidth = undefined;
+						cachedLines = undefined;
+					};
 
 					const component: Component = {
 						render(width: number) {
-							const next = renderScreen(b, theme, width, maxLines(), scroll);
-							if (next.join("\n") !== current.join("\n")) current = next;
-							return current;
+							if (cachedLines && cachedWidth === width) return cachedLines;
+							cachedWidth = width;
+							cachedLines = renderScreen(b, theme, width, maxLines(), scroll);
+							return cachedLines;
 						},
-						invalidate() {},
 						handleInput(data: string) {
+							// Close
 							if (
 								keybindings.matches(data, "tui.select.confirm") ||
-								data === "q" ||
-								data === "\r" ||
-								data === "\n" ||
-								data === "\x1b"
+								keybindings.matches(data, "tui.select.cancel") ||
+								matchesKey(data, "q") ||
+								matchesKey(data, "Q") ||
+								matchesKey(data, "enter") ||
+								matchesKey(data, "escape")
 							) {
 								done(null);
 								return;
 							}
-							if (data === "\x1b[A" || data === "k") {
+							// Scroll
+							let changed = false;
+							if (keybindings.matches(data, "tui.select.up") || matchesKey(data, "k")) {
 								scroll = Math.max(0, scroll - 3);
-							} else if (data === "\x1b[B" || data === "j") {
+								changed = true;
+							} else if (keybindings.matches(data, "tui.select.down") || matchesKey(data, "j")) {
 								scroll += 3;
-							} else if (data === "\x1b[H" || data === "g") {
+								changed = true;
+							} else if (keybindings.matches(data, "tui.select.page")) {
+								scroll += maxLines() - 2;
+								changed = true;
+							} else if (matchesKey(data, "g") || data === "\x1b[H") {
 								scroll = 0;
-							} else if (data === "\x1b[F" || data === "G") {
+								changed = true;
+							} else if (matchesKey(data, "G") || data === "\x1b[F") {
 								scroll = 100_000;
-							} else {
-								return;
+								changed = true;
 							}
-							tui.requestRender();
+							if (changed) {
+								invalidate();
+								tui.requestRender();
+							}
 						},
+						invalidate,
 					};
 					return component;
 				},
