@@ -1,0 +1,11 @@
+{
+  "name": "context",
+  "version": "0.1.0",
+  "private": true,
+  "description": "/context - graphical view of your context window: total usage bar, per-section breakdown (system prompt, skills, context files, messages, tool I/O) with per-message bars.",
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  }
+}
