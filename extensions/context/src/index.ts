@@ -2,14 +2,10 @@ import {
 	type ExtensionAPI,
 	type ExtensionCommandContext,
 	type SessionEntry,
+	type Theme,
 } from "@earendil-works/pi-coding-agent";
-import type {
-	Component,
-	KeybindingsManager,
-	TUI,
-} from "@earendil-works/pi-tui";
+import type { Component, KeybindingsManager, TUI } from "@earendil-works/pi-tui";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import type { Theme } from "@earendil-works/pi-coding-agent";
 
 /** ~4 chars per token, the classic heuristic pi itself uses for estimates. */
 const CHARS_PER_TOKEN = 4;
@@ -40,9 +36,9 @@ interface Section {
 }
 
 interface MessageRow {
-	label: string;
+	tag: "you" | "ai" | "out" | "err";
+	desc: string;
 	tokens: number;
-	error?: boolean;
 }
 
 interface ContextBreakdown {
@@ -50,42 +46,7 @@ interface ContextBreakdown {
 	contextWindow: number | null;
 	sections: Section[];
 	messages: MessageRow[];
-	messageTokens: number;
 	estimateTokens: number; // sum of all sections (our estimate)
-}
-
-function labelForMessage(entry: SessionEntry): string | undefined {
-	if (entry.type !== "message") return undefined;
-	const m = entry.message as Record<string, any>;
-	switch (m.role) {
-		case "user":
-			return `you ▸ ${firstLine(contentText(m.content), 56)}`;
-		case "assistant": {
-			const toolCalls = Array.isArray(m.content)
-				? m.content.filter((c: any) => c?.type === "toolCall")
-				: [];
-			const textLen = tokensOfContent(
-				(Array.isArray(m.content)
-					? m.content.filter((c: any) => c?.type === "text")
-					: m.content) as string | undefined,
-			);
-			if (toolCalls.length && textLen === 0) {
-				const names = toolCalls.map((c: any) => c.name ?? "?");
-				return `ai ▸ tool: ${names.join(", ").slice(0, 56)}`;
-			}
-			if (toolCalls.length) {
-				return `ai ▸ reply + ${toolCalls.length} tool call${toolCalls.length > 1 ? "s" : ""}`;
-			}
-			return `ai ▸ ${firstLine(contentText(m.content), 56) || "reply"}`;
-		}
-		case "toolResult": {
-			const name = m.toolName ?? "tool";
-			const detail = firstLine(contentText(m.content), 30);
-			return `↳ ${name}${detail ? ` ▸ ${detail}` : ""}${m.isError ? "  [error]" : ""}`;
-		}
-		default:
-			return `${m.role} ▸ message`;
-	}
 }
 
 function contentText(content: unknown): string {
@@ -101,6 +62,46 @@ function contentText(content: unknown): string {
 function firstLine(text: string, max = 60): string {
 	const line = text.replace(/\s+/g, " ").trim();
 	return line.length > max ? line.slice(0, max - 1) + "…" : line;
+}
+
+function rowForMessage(entry: SessionEntry): MessageRow | undefined {
+	if (entry.type !== "message") return undefined;
+	const m = entry.message as Record<string, any>;
+	switch (m.role) {
+		case "user":
+			return { tag: "you", desc: firstLine(contentText(m.content), 72) || "(empty)", tokens: 0 };
+		case "assistant": {
+			const toolCalls = Array.isArray(m.content)
+				? m.content.filter((c: any) => c?.type === "toolCall")
+				: [];
+			const hasText = Array.isArray(m.content)
+				? m.content.some((c: any) => c?.type === "text")
+				: typeof m.content === "string";
+			if (toolCalls.length && !hasText) {
+				const names = toolCalls.map((c: any) => c.name ?? "?");
+				return { tag: "ai", desc: `tools: ${names.join(", ").slice(0, 72)}`, tokens: 0 };
+			}
+			if (toolCalls.length) {
+				return {
+					tag: "ai",
+					desc: `reply + ${toolCalls.length} tool call${toolCalls.length > 1 ? "s" : ""} (${toolCalls.map((c: any) => c.name ?? "?").join(", ").slice(0, 60)})`,
+					tokens: 0,
+				};
+			}
+			return { tag: "ai", desc: firstLine(contentText(m.content), 72) || "reply", tokens: 0 };
+		}
+		case "toolResult": {
+			const name = m.toolName ?? "tool";
+			const detail = firstLine(contentText(m.content), 52);
+			return {
+				tag: m.isError === true ? "err" : "out",
+				desc: `${name}${detail ? " - " + detail : ""}`,
+				tokens: 0,
+			};
+		}
+		default:
+			return { tag: "ai", desc: `message (${m.role})`, tokens: 0 };
+	}
 }
 
 function buildBreakdown(ctx: ExtensionCommandContext): ContextBreakdown {
@@ -140,9 +141,9 @@ function buildBreakdown(ctx: ExtensionCommandContext): ContextBreakdown {
 			let t = 0;
 			for (const s of opts.skills) {
 				const sk = s as unknown as Record<string, unknown>;
-				t += estTokens(typeof sk.name === "string" ? sk.name : "") +
-					estTokens(typeof sk.description === "string" ? sk.description : "") +
-					estTokens(typeof sk.content === "string" ? sk.content : "");
+				t +=
+					estTokens(typeof sk.name === "string" ? sk.name : "") +
+					estTokens(typeof sk.description === "string" ? sk.description : "");
 			}
 			sections.push({ label: `skills (${opts.skills.length})`, tokens: t });
 		}
@@ -205,6 +206,8 @@ function buildBreakdown(ctx: ExtensionCommandContext): ContextBreakdown {
 							}
 						}
 					}
+				} else if (typeof m.content === "string") {
+					tokens = estTokens(m.content);
 				}
 				break;
 			}
@@ -213,20 +216,16 @@ function buildBreakdown(ctx: ExtensionCommandContext): ContextBreakdown {
 		}
 		tokens = Math.max(tokens, 1);
 		messageTokens += tokens;
-		messages.push({
-			label: labelForMessage(entry) ?? "message",
-			tokens,
-			error: m.role === "toolResult" && m.isError === true,
-		});
+		const row = rowForMessage(entry);
+		if (row) {
+			row.tokens = tokens;
+			messages.push(row);
+		}
 	}
 
 	sections.push({ label: "conversation", tokens: messageTokens });
 	if (compactionCount > 0) {
-		const label =
-			compactionSaved != null
-				? `compaction ×${compactionCount} (saved ~${fmtTokens(compactionSaved)})`
-				: `compaction ×${compactionCount}`;
-		sections.push({ label, tokens: compactionTokens });
+		sections.push({ label: `compaction x${compactionCount}`, tokens: compactionTokens });
 	}
 
 	const estimateTokens = sections.reduce((a, s) => a + s.tokens, 0);
@@ -235,7 +234,6 @@ function buildBreakdown(ctx: ExtensionCommandContext): ContextBreakdown {
 		contextWindow,
 		sections,
 		messages,
-		messageTokens,
 		estimateTokens,
 	};
 }
@@ -252,79 +250,148 @@ function pickColor(pct: number): "success" | "warning" | "error" {
 	return "success";
 }
 
-const BAR_WIDTH = 24;
+type BarColor = "success" | "warning" | "error" | "accent" | "muted";
 
-function bar(ratio: number, color: "success" | "warning" | "error", theme: Theme): string {
-	const filled = Math.round(Math.max(0, Math.min(1, ratio)) * BAR_WIDTH);
-	return (
-		theme.fg(color, "█".repeat(filled)) +
-		theme.fg("dim", "░".repeat(BAR_WIDTH - filled))
+function pad(label: string, width: number): string {
+	const w = visibleWidth(label);
+	return w >= width ? truncateToWidth(label, width) : label + " ".repeat(width - w);
+}
+
+/** One line:  label  [bar]  value   — fits exactly `width` visible columns. */
+function meterRow(
+	label: string,
+	ratio: number,
+	value: string,
+	color: BarColor,
+	width: number,
+	theme: Theme,
+): string {
+	const barW = Math.max(
+		8,
+		Math.min(24, width - visibleWidth(label) - visibleWidth(value) - 6),
 	);
+	const filled = Math.round(Math.max(0, Math.min(1, ratio)) * barW);
+	const bar = theme.fg(color, "█".repeat(filled)) + theme.fg("dim", "░".repeat(barW - filled));
+	const gap = Math.max(
+		1,
+		Math.floor((width - visibleWidth(label) - barW - visibleWidth(value)) / 2),
+	);
+	const l = color === "muted" ? theme.fg("muted", label) : theme.fg(color, label);
+	const v = color === "muted" ? theme.fg("muted", value) : theme.fg(color, value);
+	return `${l}${" ".repeat(Math.max(1, gap))}${bar}${" ".repeat(Math.max(1, gap))}${v}`;
 }
 
-function padOrTrunc(label: string, width: number): string {
-	return visibleWidth(label) >= width ? truncateToWidth(label, width) : label + " ".repeat(width - visibleWidth(label));
+const TAG_STYLE: Record<MessageRow["tag"], { label: string; color: BarColor }> = {
+	you: { label: "you", color: "accent" },
+	ai: { label: "ai ", color: "success" },
+	out: { label: "out", color: "muted" },
+	err: { label: "ERR", color: "error" },
+};
+
+function renderMessageRow(
+	m: MessageRow,
+	maxTokens: number,
+	width: number,
+	theme: Theme,
+): string {
+	const t = TAG_STYLE[m.tag];
+	const value = fmtTokens(m.tokens);
+	const barW = Math.max(6, Math.min(14, width - 2 - 4 - visibleWidth(value) - 2 - 2));
+	const descW = Math.max(12, width - 2 - 4 - visibleWidth(value) - barW - 4);
+	const ratio = maxTokens > 0 ? m.tokens / maxTokens : 0;
+	const barColor: BarColor =
+		m.tag === "err" ? "error" : ratio > 0.66 ? "warning" : m.tag === "out" ? "muted" : "success";
+	const filled = Math.round(ratio * barW);
+	const bar = theme.fg(barColor, "█".repeat(filled)) + theme.fg("dim", "░".repeat(barW - filled));
+	const desc =
+		m.tag === "err" ? theme.fg("error", pad(m.desc, descW)) : theme.fg("muted", pad(m.desc, descW));
+	const val = theme.fg(barColor, value);
+	const tag = theme.fg(t.color, t.label);
+	return `  ${tag} ${desc} ${bar} ${val}`;
 }
 
-function renderScreen(b: ContextBreakdown, theme: Theme, width: number): string[] {
-	const lines: string[] = [];
+function renderScreen(
+	b: ContextBreakdown,
+	theme: Theme,
+	width: number,
+	maxLines: number,
+	scroll: number,
+): string[] {
+	width = Math.max(56, width);
+	maxLines = Math.max(10, maxLines);
+
 	const win = b.contextWindow;
 	const shownTokens = b.tokens ?? b.estimateTokens;
+	const lines: string[] = [];
 
-	// Header
-	lines.push(theme.bold(` Context`));
+	// --- Header (always visible) ---
+	lines.push(
+		theme.bold(" context") +
+			(b.tokens == null ? theme.fg("dim", "  ~estimated") : "") +
+			theme.fg("dim", "  " + (b.contextWindow ? `window ${fmtTokens(b.contextWindow)}` : "")),
+	);
 	lines.push("");
 
-	// Total line
 	if (win && shownTokens != null) {
 		const pct = Math.min(100, (shownTokens / win) * 100);
 		const color = pickColor(pct);
-		const est = b.tokens == null ? theme.fg("dim", " (est)") : "";
 		lines.push(
-			` ${theme.fg("muted", "window ")}${fmtTokens(shownTokens ?? 0)} / ${fmtTokens(win)}` +
-				`${theme.fg("muted", "  ")}${theme.fg(color, pct.toFixed(0) + "%")}${est}`,
+			meterRow(
+				"total",
+				shownTokens! / win,
+				`${fmtTokens(shownTokens ?? 0)} / ${fmtTokens(win)}  ${pct.toFixed(0)}%`,
+				color,
+				width - 2,
+				theme,
+			),
 		);
-		lines.push(` ${bar(shownTokens! / win, color, theme)}`);
-		if (b.tokens == null) {
-			lines.push(` ${theme.fg("dim", "no provider usage yet - showing estimate")}`);
-		}
 	} else if (shownTokens != null) {
-		lines.push(` ${theme.fg("muted", "usage ")}~${fmtTokens(shownTokens)} tokens (estimated)`);
+		lines.push(meterRow("total", 0, `~${fmtTokens(shownTokens)} (no window info)`, "muted", width - 2, theme));
 	} else {
-		lines.push(theme.fg("muted", " no usage data yet"));
+		lines.push(theme.fg("muted", "  no usage data yet"));
 	}
 	lines.push("");
 
-	// Breakdown: normalize against window when known
+	// --- Section breakdown ---
 	const normBase = win ?? (b.estimateTokens || 1);
-	const maxSecLabel = Math.min(34, Math.max(14, width - 24));
-	let biggest = b.sections.reduce((a, s) => (s.tokens > (a?.tokens ?? 0) ? s : a), undefined as Section | undefined);
-
+	lines.push(theme.fg("dim", "  breakdown (share of window)"));
 	for (const s of b.sections) {
 		const pct = s.tokens / normBase;
-		const color = s === biggest && biggest ? pickColor(pct * 100) : "muted";
-		const label = s === biggest ? theme.fg(color, s.label) : theme.fg("muted", s.label);
-		const value =
-			theme.fg(color, fmtTokens(s.tokens) + (win ? ` (${(pct * 100).toFixed(1)}%)` : " (est)"));
-		lines.push(` ${padOrTrunc(label, maxSecLabel)}${value}`);
-		if (s.tokens > 0 && s.label === "conversation" && b.messages.length) {
-			// Per-message bars, scaled to the conversation's own total
-			const scaleMax = Math.max(...b.messages.map((m) => m.tokens), 1);
-			const mw = Math.min(16, Math.max(8, width - maxSecLabel - 22));
-			for (const m of b.messages) {
-				const r = m.tokens / scaleMax;
-				const mcolor = m.error ? "error" : r > 0.66 ? "warning" : "success";
-				const mlabel = m.error ? theme.fg("error", m.label) : theme.fg("muted", m.label);
-				const mbar = bar(r, mcolor, theme);
-				const mval = theme.fg(mcolor, ` ${fmtTokens(m.tokens)}`);
-				lines.push(`  ${padOrTrunc(mlabel, maxSecLabel - 1)}${mbar}${mval}`);
-			}
-		}
+		const color: BarColor =
+			pct >= 0.4 ? pickColor(pct * 100) : pct >= 0.05 ? "accent" : "muted";
+		const value = win
+			? `${fmtTokens(s.tokens)}  ${(pct * 100).toFixed(pct * 100 < 10 ? 1 : 0)}%`
+			: `~${fmtTokens(s.tokens)}`;
+		lines.push(`  ${meterRow(s.label, pct, value, color, width - 4, theme)}`);
+	}
+	lines.push("");
+
+	// --- Messages (scrollable, biggest first) ---
+	const sorted = [...b.messages].sort((a, c) => c.tokens - a.tokens);
+	const maxTokens = sorted.length ? Math.max(...sorted.map((m) => m.tokens)) : 1;
+
+	const fixedSoFar = lines.length;
+	const footerReserve = 2;
+	const listH = Math.max(2, maxLines - fixedSoFar - footerReserve - (sorted.length ? 1 : 0));
+	const scrollMax = Math.max(0, sorted.length - listH);
+	const off = Math.min(scroll, scrollMax);
+
+	if (sorted.length) {
+		lines.push(theme.fg("dim", `  messages - top consumers of ${fmtTokens(b.messages.reduce((a, m) => a + m.tokens, 0))}`));
+	}
+	for (const m of sorted.slice(off, off + listH)) {
+		lines.push(renderMessageRow(m, maxTokens, width, theme));
+	}
+	if (sorted.length && scrollMax > 0) {
+		lines.push(theme.fg("dim", `  (${off + 1}-${off + listH} of ${sorted.length})`));
+	} else if (sorted.length) {
+		lines.push(theme.fg("dim", `  (${sorted.length} total)`));
 	}
 
-	lines.push("");
-	lines.push(theme.fg("dim", " tokens estimated at ~4 chars/token; per-message bars scaled to conversation"));
-	return lines;
+	// Pad to a stable height so the view doesn't jump between renders
+	while (lines.length < maxLines - 1) lines.push("");
+	lines.push(theme.fg("dim", "  j/k or arrows: scroll   g/G: top/bottom   q or esc: close"));
+	return lines.slice(0, maxLines);
 }
 
 export default function (pi: ExtensionAPI) {
@@ -346,12 +413,18 @@ export default function (pi: ExtensionAPI) {
 
 			const b = buildBreakdown(ctx);
 
-			const result = await ctx.ui.custom<string | null>(
+			await ctx.ui.custom<string | null>(
 				(tui: TUI, theme: Theme, keybindings: KeybindingsManager, done) => {
-					let current = renderScreen(b, theme, initialWidth());
+					let scroll = 0;
+
+					const terminal = (tui as unknown as { terminal?: { rows?: number } }).terminal;
+					const maxLines = () => Math.max(10, (terminal?.rows ?? 24) - 2);
+
+					let current: string[] = [];
+
 					const component: Component = {
 						render(width: number) {
-							const next = renderScreen(b, theme, Math.max(40, width));
+							const next = renderScreen(b, theme, width, maxLines(), scroll);
 							if (next.join("\n") !== current.join("\n")) current = next;
 							return current;
 						},
@@ -360,13 +433,25 @@ export default function (pi: ExtensionAPI) {
 							if (
 								keybindings.matches(data, "tui.select.confirm") ||
 								data === "q" ||
-								data === " " ||
 								data === "\r" ||
 								data === "\n" ||
 								data === "\x1b"
 							) {
 								done(null);
+								return;
 							}
+							if (data === "\x1b[A" || data === "k") {
+								scroll = Math.max(0, scroll - 3);
+							} else if (data === "\x1b[B" || data === "j") {
+								scroll += 3;
+							} else if (data === "\x1b[H" || data === "g") {
+								scroll = 0;
+							} else if (data === "\x1b[F" || data === "G") {
+								scroll = 100_000;
+							} else {
+								return;
+							}
+							tui.requestRender();
 						},
 					};
 					return component;
@@ -374,9 +459,4 @@ export default function (pi: ExtensionAPI) {
 			);
 		},
 	});
-}
-
-/** Best-effort initial width for first paint; render() re-renders with the real width. */
-function initialWidth(): number {
-	return process.stdout.columns && process.stdout.columns > 20 ? process.stdout.columns : 100;
 }
