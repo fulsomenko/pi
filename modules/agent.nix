@@ -14,6 +14,7 @@
 #           pi.agent.api
 #           pi.agent.apiKey
 #           pi.agent.models
+#           pi.agent.extraProviders
 #           pi.agent.prompts
 #           pi.agent.sendSessionAffinityHeaders
 #           pi.agent.sessionAffinityFormat
@@ -27,6 +28,47 @@
 
 let
   cfg = config.pi.agent;
+
+  # A model record, as accepted by pi's models.json schema. Shared by the
+  # primary provider (pi.agent.models) and pi.agent.extraProviders.
+  modelRecordType = lib.types.submodule {
+    options = {
+      id = lib.mkOption {
+        type = lib.types.str;
+        description = "Model id served by the endpoint, e.g. qwen3-coder:30b.";
+      };
+      name = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional display name.";
+      };
+      contextWindow = lib.mkOption {
+        type = lib.types.nullOr lib.types.int;
+        default = null;
+        description = "Optional context window size (pi defaults to 128000).";
+      };
+      maxTokens = lib.mkOption {
+        type = lib.types.nullOr lib.types.int;
+        default = null;
+        description = "Optional max output tokens (pi defaults to 16384).";
+      };
+      reasoning = lib.mkOption {
+        type = lib.types.nullOr lib.types.bool;
+        default = null;
+        description = "Optional reasoning flag (pi defaults to false); enables pi's /thinking levels for the model.";
+      };
+      thinkingLevelMap = lib.mkOption {
+        type = lib.types.attrsOf (lib.types.nullOr lib.types.str);
+        default = { };
+        description = "Optional mapping from pi thinking levels (off/minimal/low/medium/high) to the value sent to the endpoint per level (pi: thinkingLevelMap); null marks a level unsupported. Needed when the endpoint accepts only a subset of level names, e.g. { off = \"none\"; high = \"xhigh\"; } for Ollama, which understands none/low/medium/xhigh.";
+      };
+      samplingParams = lib.mkOption {
+        type = lib.types.attrsOf samplingValue;
+        default = { };
+        description = "Optional sampling params merged into every request body (pi: samplingParams, OpenAI-compatible APIs). E.g. { reasoning_effort = \"low\"; }.";
+      };
+    };
+  };
 
   # Lazy by design: only forced when the activation script is produced
   # (pi.agent.enable = true with a valid pi.agent.user).
@@ -67,10 +109,15 @@ let
   # unconditionally is harmless (a few bytes of JSON).
   modelsJson = pkgs.writeText "pi-models.json" (builtins.toJSON {
     "$schema" = "https://pi.dev/schemas/models.schema.json";
-    providers.${cfg.provider} = {
+    providers = { ${cfg.provider} = {
       inherit (cfg) baseUrl api apiKey;
       models = map modelToJson cfg.models;
-    };
+    }; } // lib.mapAttrs (_name: p: {
+      baseUrl = p.baseUrl;
+      api = p.api;
+      apiKey = p.apiKey;
+      models = map modelToJson p.models;
+    }) cfg.extraProviders;
   });
 
   # mcp.json, one entry per server. Optional fields follow pi's mcp.json
@@ -191,50 +238,49 @@ in
     # _values of a map_, not a fixed field set -- so each entry is a
     # submodule with the fields the pi models.json schema accepts.
     models = lib.mkOption {
-      type = lib.types.listOf (lib.types.submodule {
-        options = {
-          id = lib.mkOption {
-            type = lib.types.str;
-            description = "Model id served by the endpoint, e.g. qwen3-coder:30b.";
-          };
-          name = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "Optional display name.";
-          };
-          contextWindow = lib.mkOption {
-            type = lib.types.nullOr lib.types.int;
-            default = null;
-            description = "Optional context window size (pi defaults to 128000).";
-          };
-          maxTokens = lib.mkOption {
-            type = lib.types.nullOr lib.types.int;
-            default = null;
-            description = "Optional max output tokens (pi defaults to 16384).";
-          };
-          reasoning = lib.mkOption {
-            type = lib.types.nullOr lib.types.bool;
-            default = null;
-            description = "Optional reasoning flag (pi defaults to false); enables pi's /thinking levels for the model.";
-          };
-          thinkingLevelMap = lib.mkOption {
-            type = lib.types.attrsOf (lib.types.nullOr lib.types.str);
-            default = { };
-            description = "Optional mapping from pi thinking levels (off/minimal/low/medium/high) to the value sent to the endpoint per level (pi: thinkingLevelMap); null marks a level unsupported. Needed when the endpoint accepts only a subset of level names, e.g. { off = \"none\"; high = \"xhigh\"; } for Ollama, which understands none/low/medium/xhigh.";
-          };
-          samplingParams = lib.mkOption {
-            type = lib.types.attrsOf samplingValue;
-            default = { };
-            description = "Optional sampling params merged into every request body (pi: samplingParams, OpenAI-compatible APIs). E.g. { reasoning_effort = \"low\"; }.";
-          };
-        };
-      });
+      type = lib.types.listOf modelRecordType;
       default = [ ];
       example = [
         { id = "qwen3-coder:30b"; contextWindow = 65536; maxTokens = 32000; }
         { id = "qwen3.8:27b-128k"; contextWindow = 131072; samplingParams.reasoning_effort = "low"; }
       ];
       description = "Models the endpoint exposes. Entries not set are omitted (pi applies schema defaults).";
+    };
+
+    # Additional providers, merged into models.json's providers table next to
+    # the primary one (pi.agent.provider). Each key becomes a provider pi can
+    # reach, so e.g. the same model served by Ollama and by a standalone
+    # llama.cpp server can be selected side by side in pi's /model picker --
+    # that is the engine switch. baseUrl is required per provider; api/apiKey
+    # default to the primary provider's values when left null... they do not
+    # inherit automatically, so set them explicitly where they differ.
+    extraProviders = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule {
+        options = {
+          baseUrl = lib.mkOption {
+            type = lib.types.str;
+            description = "API base URL for this provider (e.g. http://192.168.1.100:18080/v1).";
+          };
+          api = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "API implementation (null = pi's default for the endpoint).";
+          };
+          apiKey = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "API key (null = none; local OpenAI-compatible servers accept a dummy value).";
+          };
+          models = lib.mkOption {
+            type = lib.types.listOf modelRecordType;
+            default = [ ];
+            description = "Models this provider exposes.";
+          };
+        };
+      });
+      default = { };
+      example = { llamacpp = { baseUrl = "http://host:18080/v1"; models = [ { id = "qwen4:35b-a3b"; } ]; }; };
+      description = "Extra providers merged into models.json, selectable alongside the primary one in pi's /model picker.";
     };
 
     # Prompt templates -> ~/.pi/agent/prompts/<name>.md (pi docs/prompt-templates.md).
