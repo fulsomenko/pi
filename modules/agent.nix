@@ -67,6 +67,19 @@ let
         default = { };
         description = "Optional sampling params merged into every request body (pi: samplingParams, OpenAI-compatible APIs). E.g. { reasoning_effort = \"low\"; }.";
       };
+      samplingParamsByThinkingLevel = lib.mkOption {
+        type = lib.types.attrsOf (lib.types.attrsOf samplingValue);
+        default = { };
+        description = ''
+          Optional per-thinking-level sampling param overrides (pi:
+          samplingParamsByThinkingLevel, OpenAI-compatible APIs only). Keys are
+          PI thinking levels (off/minimal/low/medium/high/xhigh/max), NOT
+          provider values -- this is the mechanism pi actually uses to control
+          thinking on openai-completions endpoints (resolveSamplingParams reads
+          samplingParamsByThinkingLevel[level], never thinkingLevelMap). E.g. for
+          a llama-server: { low = { reasoning_effort = \"low\"; }; high = { reasoning_effort = \"high\"; }; }.
+        '';
+      };
     };
   };
 
@@ -97,6 +110,7 @@ let
     // lib.optionalAttrs (m.reasoning != null) { reasoning = m.reasoning; }
     // lib.optionalAttrs (m.thinkingLevelMap != { }) { thinkingLevelMap = m.thinkingLevelMap; }
     // lib.optionalAttrs (m.samplingParams != { }) { samplingParams = m.samplingParams; }
+    // lib.optionalAttrs (m.samplingParamsByThinkingLevel != { }) { inherit (m) samplingParamsByThinkingLevel; }
     // lib.optionalAttrs cfg.sendSessionAffinityHeaders ({ compat = {
          sendSessionAffinityHeaders = true;
          sessionAffinityFormat = cfg.sessionAffinityFormat;
