@@ -15,11 +15,13 @@ build your own.
   instance on a-workstation (managed by the dotfiles'
   `modules/services/searxng.nix`). No external search API. Endpoint
   precedence: `SEARXNG_URL` env → `searxngUrl` in pi settings →
-  the default (`http://127.0.0.1:8888`, for a local instance). Two clients:
-  `pi` defaults to the LAN address (`searxngUrl` in settings,
-  `http://192.168.1.100:8888`); `pi-tailscale` (dotfiles
-  `workstation-profile.nix`) sets `SEARXNG_URL=http://100.64.0.5:8888` for
-  away use. No fallback logic — pick the client for where you are.
+  the default (`http://127.0.0.1:8888`, for a local instance). Two clients,
+  one per a-workstation address: `pi` uses the LAN agent dir (all endpoints
+  at `192.168.1.100`); `pi-tailscale` (dotfiles `workstation-profile.nix`)
+  switches the whole agent dir via `PI_CODING_AGENT_DIR=~/.pi/agent-tailscale`
+  (installed by `modules/agent.nix`'s `pi.agent.tailnetVariant`: same models,
+  tailnet URLs, shared auth/sessions) for away use. No fallback logic — pick
+  the client for where you are.
   Options: `query` (required), `categories`, `language`, `timeRange`
   (day/week/month/year), `safeSearch` (0/1/2), `maxResults` (default 8).
   Core logic is dependency-free in `src/searx.ts`; tests (mocked HTTP):

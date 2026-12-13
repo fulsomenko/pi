@@ -5,6 +5,12 @@
 #             compatible endpoint".
 #           - mcp.json: user-level MCP servers. See pi docs/mcp.md, "Configure
 #             servers".
+#           - tailnet variant (pi.agent.tailnetVariant): a SECOND agent dir
+#             (~/.pi/agent-tailscale) carrying tailnet endpoint URLs, with
+#             auth/settings/sessions/prompts symlinked from the primary dir so
+#             login and history stay shared. Selected at runtime with
+#             PI_CODING_AGENT_DIR=~/.pi/agent-tailscale (the pi-tailscale
+#             wrapper in the consuming dotfiles).
 #          (plus docs/configuration.md, "Agent directory")
 # Platform: NixOS
 # Options:  pi.agent.enable
@@ -19,6 +25,7 @@
 #           pi.agent.sendSessionAffinityHeaders
 #           pi.agent.sessionAffinityFormat
 #           pi.agent.mcpServers
+#           pi.agent.tailnetVariant.{enable,baseUrl,extraProviders,mcpServers}
 #
 # Only standard NixOS specialArgs (config/lib/pkgs) are used: a NixOS module
 # is applied exactly once (lib/modules.nix loadModule/applyModuleArgs) and
@@ -82,6 +89,100 @@ let
           llama-server whose --jinja template 400s on unknown effort names):
           { low = { reasoning_effort = \"low\"; }; high = { reasoning_effort = \"high\"; }; }.
         '';
+      };
+    };
+  };
+
+  # Provider schema shared by pi.agent.extraProviders and
+  # pi.agent.tailnetVariant.extraProviders (extracted so the variant re-declares
+  # the same shape instead of duplicating it).
+  extraProviderSubmodule = lib.types.submodule {
+    options = {
+      baseUrl = lib.mkOption {
+        type = lib.types.str;
+        description = "API base URL for this provider (e.g. http://192.168.1.100:18080/v1).";
+      };
+      api = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "API implementation (null = pi's default for the endpoint).";
+      };
+      apiKey = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "API key (null = none; local OpenAI-compatible servers accept a dummy value).";
+      };
+      models = lib.mkOption {
+        type = lib.types.listOf modelRecordType;
+        default = [ ];
+        description = "Models this provider exposes.";
+      };
+    };
+  };
+
+  # MCP server schema shared by pi.agent.mcpServers and
+  # pi.agent.tailnetVariant.mcpServers (same extraction rationale).
+  mcpServerSubmodule = lib.types.submodule {
+    options = {
+      command = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Executable of a stdio server (one program, not a shell string). Mutually exclusive with url.";
+      };
+      args = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Arguments of a stdio server.";
+      };
+      env = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = { };
+        description = "Env vars for a stdio server. Values may use \${NAME} interpolation or !command.";
+      };
+      cwd = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Working directory of a stdio server; ~/... and relative paths resolve as pi documents.";
+      };
+      url = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Streamable-HTTP endpoint of a remote server. Mutually exclusive with command.";
+      };
+      headers = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = { };
+        description = "HTTP headers, e.g. { Authorization = \"Bearer \${TOKEN}\"; }. \${NAME} and !command allowed.";
+      };
+      description = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "One-sentence summary of what the server offers (shown in the system prompt).";
+      };
+      enabled = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Keep the entry but do not connect (pi's enabled: false).";
+      };
+      timeout = lib.mkOption {
+        type = lib.types.nullOr lib.types.int;
+        default = null;
+        description = "Per-request timeout in seconds (pi defaults to 60).";
+      };
+      type = lib.mkOption {
+        type = lib.types.nullOr (lib.types.enum [ "stdio" "http" "streamable-http" ]);
+        default = null;
+        description = "Optional transport; pi infers stdio from command, http from url.";
+      };
+      exposure = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "How the server's tools reach the model (pi docs/mcp.md, tool exposure).";
+      };
+      toolExposure = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Per-tool exposure. Omitted; see pi docs/mcp.md for the expected shape.";
       };
     };
   };
@@ -161,6 +262,28 @@ let
   hasMcp = cfg.mcpServers != { };
   mcpJson = pkgs.writeText "pi-mcp.json" (builtins.toJSON {
     mcpServers = lib.mapAttrs (name: server: serverToJson server) cfg.mcpServers;
+  });
+
+  # Tailnet variant artifacts. Same models/prompts as the primary config --
+  # only the provider/MCP URLs differ. The let bindings are lazy, so a null
+  # variant never forces variant.baseUrl; hasVariant short-circuits on null.
+  hasVariant = cfg.tailnetVariant != null && cfg.tailnetVariant.enable;
+  variantDirName = "agent-tailscale";
+  modelsJsonVariant = pkgs.writeText "pi-models-tailscale.json" (builtins.toJSON {
+    "$schema" = "https://pi.dev/schemas/models.schema.json";
+    providers = { ${cfg.provider} = {
+      inherit (cfg) api apiKey;
+      baseUrl = cfg.tailnetVariant.baseUrl;
+      models = map modelToJson cfg.models;
+    }; } // lib.mapAttrs (_name: p: {
+      baseUrl = p.baseUrl;
+      api = p.api;
+      apiKey = p.apiKey;
+      models = map modelToJson p.models;
+    }) cfg.tailnetVariant.extraProviders;
+  });
+  mcpJsonVariant = pkgs.writeText "pi-mcp-tailscale.json" (builtins.toJSON {
+    mcpServers = lib.mapAttrs (name: server: serverToJson server) cfg.tailnetVariant.mcpServers;
   });
 
   # Prompt templates: turn each `pi.agent.prompts.<name>` entry into a
@@ -272,29 +395,7 @@ in
     # default to the primary provider's values when left null... they do not
     # inherit automatically, so set them explicitly where they differ.
     extraProviders = lib.mkOption {
-      type = lib.types.attrsOf (lib.types.submodule {
-        options = {
-          baseUrl = lib.mkOption {
-            type = lib.types.str;
-            description = "API base URL for this provider (e.g. http://192.168.1.100:18080/v1).";
-          };
-          api = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "API implementation (null = pi's default for the endpoint).";
-          };
-          apiKey = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "API key (null = none; local OpenAI-compatible servers accept a dummy value).";
-          };
-          models = lib.mkOption {
-            type = lib.types.listOf modelRecordType;
-            default = [ ];
-            description = "Models this provider exposes.";
-          };
-        };
-      });
+      type = lib.types.attrsOf extraProviderSubmodule;
       default = { };
       example = { llamacpp = { baseUrl = "http://host:18080/v1"; models = [ { id = "qwen4:35b-a3b"; } ]; }; };
       description = "Extra providers merged into models.json, selectable alongside the primary one in pi's /model picker.";
@@ -345,70 +446,7 @@ in
     # Map: server name -> server config. Names may contain only letters,
     # digits, _ and -; each server needs a command (stdio) or a url (http).
     mcpServers = lib.mkOption {
-      type = lib.types.attrsOf (lib.types.submodule {
-        options = {
-          command = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "Executable of a stdio server (one program, not a shell string). Mutually exclusive with url.";
-          };
-          args = lib.mkOption {
-            type = lib.types.listOf lib.types.str;
-            default = [ ];
-            description = "Arguments of a stdio server.";
-          };
-          env = lib.mkOption {
-            type = lib.types.attrsOf lib.types.str;
-            default = { };
-            description = "Env vars for a stdio server. Values may use \${NAME} interpolation or !command.";
-          };
-          cwd = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "Working directory of a stdio server; ~/... and relative paths resolve as pi documents.";
-          };
-          url = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "Streamable-HTTP endpoint of a remote server. Mutually exclusive with command.";
-          };
-          headers = lib.mkOption {
-            type = lib.types.attrsOf lib.types.str;
-            default = { };
-            description = "HTTP headers, e.g. { Authorization = \"Bearer \${TOKEN}\"; }. \${NAME} and !command allowed.";
-          };
-          description = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "One-sentence summary of what the server offers (shown in the system prompt).";
-          };
-          enabled = lib.mkOption {
-            type = lib.types.bool;
-            default = true;
-            description = "Keep the entry but do not connect (pi's enabled: false).";
-          };
-          timeout = lib.mkOption {
-            type = lib.types.nullOr lib.types.int;
-            default = null;
-            description = "Per-request timeout in seconds (pi defaults to 60).";
-          };
-          type = lib.mkOption {
-            type = lib.types.nullOr (lib.types.enum [ "stdio" "http" "streamable-http" ]);
-            default = null;
-            description = "Optional transport; pi infers stdio from command, http from url.";
-          };
-          exposure = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "How the server's tools reach the model (pi docs/mcp.md, tool exposure).";
-          };
-          toolExposure = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "Per-tool exposure. Omitted; see pi docs/mcp.md for the expected shape.";
-          };
-        };
-      });
+      type = lib.types.attrsOf mcpServerSubmodule;
       default = { };
       example = {
         filesystem = {
@@ -422,6 +460,48 @@ in
         };
       };
       description = "User-level MCP servers (pi docs/mcp.md), written to the user's ~/.pi/agent/mcp.json.";
+    };
+
+    # Tailnet variant of the agent config: a SECOND agent directory
+    # (~/.pi/agent-tailscale) with the same models/prompts and shared
+    # auth/sessions/settings (symlinks into the primary dir), but every
+    # endpoint URL swapped to the tailnet address. Selected at runtime with
+    # PI_CODING_AGENT_DIR=~/.pi/agent-tailscale (the pi-tailscale wrapper in
+    # the consuming dotfiles). Only the URLs below are variant-specific --
+    # models, provider key, api/apiKey and prompts are shared with the
+    # primary config, so the two clients cannot drift in model behaviour.
+    tailnetVariant = lib.mkOption {
+      type = lib.types.nullOr (lib.types.submodule {
+        options = {
+          enable = lib.mkEnableOption "the tailnet variant agent directory";
+
+          baseUrl = lib.mkOption {
+            type = lib.types.str;
+            description = "Tailnet API base URL of the primary model endpoint (e.g. http://100.64.0.5:11434/v1).";
+          };
+
+          extraProviders = lib.mkOption {
+            type = lib.types.attrsOf extraProviderSubmodule;
+            default = { };
+            description = "Tailnet URLs for the extra providers (same names and models as pi.agent.extraProviders).";
+          };
+
+          mcpServers = lib.mkOption {
+            type = lib.types.attrsOf mcpServerSubmodule;
+            default = { };
+            description = "MCP servers with tailnet endpoints (same names as pi.agent.mcpServers).";
+          };
+        };
+      });
+      default = null;
+      example = {
+        enable = true;
+        baseUrl = "http://100.64.0.5:11434/v1";
+        extraProviders.llamacpp.baseUrl = "http://100.64.0.5:18081/v1";
+        mcpServers.kanban-tracker.command = "kanban-mcp";
+        mcpServers.kanban-tracker.args = [ "http://100.64.0.5:5177" ];
+      };
+      description = "Install a tailnet-endpoint variant of the agent config into ~/.pi/agent-tailscale (null or enable = false to disable).";
     };
   };
 
@@ -440,6 +520,18 @@ in
         assertion = lib.all (s: s.command != null || s.url != null)
           (lib.mapAttrsToList (_: s: s) cfg.mcpServers);
         message = "pi.agent.mcpServers: each server needs a command (stdio) or a url (http)";
+      }
+      { # Variant servers reuse the same shape rules as the primary ones.
+        assertion = !hasVariant ||
+          (lib.all (name: builtins.match "[a-zA-Z0-9_-]+" name != null)
+            (builtins.attrNames cfg.tailnetVariant.mcpServers));
+        message = "pi.agent.tailnetVariant.mcpServers: server names may contain only letters, digits, _ and -";
+      }
+      {
+        assertion = !hasVariant ||
+          (lib.all (s: s.command != null || s.url != null)
+            (lib.mapAttrsToList (_: s: s) cfg.tailnetVariant.mcpServers));
+        message = "pi.agent.tailnetVariant.mcpServers: each server needs a command (stdio) or a url (http)";
       }
     ];
 
@@ -464,6 +556,32 @@ in
         # as a file so relinking replaces rather than nests inside it.
         ln -sfn ${promptsDir} "${home}/.pi/agent/prompts"
         chown -h ${cfg.user} "${home}/.pi/agent/prompts"
+      ''}
+      ${lib.optionalString hasVariant ''
+        # Tailnet variant dir: endpoint-swapped models.json/mcp.json, plus
+        # symlinks for the state that must stay shared (auth, settings,
+        # sessions, prompts). CAVEAT: if pi rewrites settings.json/auth.json
+        # via rename(2), the symlink here is replaced by a private copy and
+        # the two clients diverge; re-running switch restores the sharing.
+        # sessions is pre-created so the symlink is never left dangling.
+        mkdir -p "${home}/.pi/${variantDirName}" "${home}/.pi/agent/sessions"
+        chown ${cfg.user} "${home}/.pi/${variantDirName}"
+        ln -sf ${modelsJsonVariant} "${home}/.pi/${variantDirName}/models.json"
+        chown -h ${cfg.user} "${home}/.pi/${variantDirName}/models.json"
+        ${lib.optionalString (cfg.tailnetVariant.mcpServers != { }) ''
+          ln -sf ${mcpJsonVariant} "${home}/.pi/${variantDirName}/mcp.json"
+          chown -h ${cfg.user} "${home}/.pi/${variantDirName}/mcp.json"
+        ''}
+        ${lib.optionalString hasPrompts ''
+          ln -sfn ${promptsDir} "${home}/.pi/${variantDirName}/prompts"
+          chown -h ${cfg.user} "${home}/.pi/${variantDirName}/prompts"
+        ''}
+        ln -sfn "${home}/.pi/agent/auth.json" "${home}/.pi/${variantDirName}/auth.json"
+        chown -h ${cfg.user} "${home}/.pi/${variantDirName}/auth.json"
+        ln -sfn "${home}/.pi/agent/settings.json" "${home}/.pi/${variantDirName}/settings.json"
+        chown -h ${cfg.user} "${home}/.pi/${variantDirName}/settings.json"
+        ln -sfn "${home}/.pi/agent/sessions" "${home}/.pi/${variantDirName}/sessions"
+        chown -h ${cfg.user} "${home}/.pi/${variantDirName}/sessions"
       ''}
     '';
   };
