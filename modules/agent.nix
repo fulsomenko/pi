@@ -101,11 +101,15 @@ let
           (defaults: minimal=1024, low=2048, medium=8192, high=16384 tokens).
           Use for endpoints that enforce a HARD thinking budget -- unlike
           reasoning_effort, which is only a prompt hint the model may ignore.
-          For llama-server use "reasoning_budget_tokens" AND pair it with
+          For llama-server use "thinking_budget_tokens" AND pair it with
           samplingParams carrying the template's think markers
           (reasoning_budget_start_tag / reasoning_budget_end_tags): the server
           only arms its budget sampler when start AND end tags are present;
-          without them the field is accepted but NOT enforced.
+          without them the field is accepted but NOT enforced. NOTE: pi's
+          models.json schema restricts this to the constants
+          thinking_token_budget / thinking_budget / thinking_budget_tokens --
+          any other value makes pi reject the entire models.json (all models
+          disappear), so keep it to those three.
         '';
       };
     };
