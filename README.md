@@ -11,6 +11,14 @@ build your own.
 
 - **`hello/`** — demo: a `/hello` command, a `greet` tool, a `session_start` notice. Proof that a local `.ts` extension loads.
 - **`rm-guard/`** — before pi runs a **destructive** bash command (`rm` and same-weight: `git reset --hard`, `git push --force`, `git clean -f`, `find -delete`, `dd`, `mv -f`, `chmod`/`chown -R`, `truncate -s0`, raw-disk redirects), it pauses for a **yes/no** confirm; `no` blocks the call. Always asks (no allow-list). Scope + rules live in `rm-guard/src/index.ts`.
+- **`search/`** — a `search` tool: web search via the self-hosted SearXNG
+  instance on a-smol-workstation (`http://127.0.0.1:8888`, managed by the
+  dotfiles' `modules/services/searxng.nix`). No external search API. Endpoint
+  precedence: `SEARXNG_URL` env → `searxngUrl` in pi settings → the default.
+  Options: `query` (required), `categories`, `language`, `timeRange`
+  (day/week/month/year), `safeSearch` (0/1/2), `maxResults` (default 8).
+  Core logic is dependency-free in `src/searx.ts`; tests (mocked HTTP):
+  `npm test` / `node --test src/*.test.ts`.
 - **`context/`** — `/context`: a graphical view of your context window. Total usage bar vs the model window, per-section breakdown (system prompt, skills, context files, conversation, compactions) with % of window, and per-message bars scaled to the conversation (biggest consumers at a glance, errors flagged). Tokens estimated at ~4 chars/token when provider usage isn't available.
 
 > **Prompt-shorthand commands are not extensions.** `/card`, `/planning`,
