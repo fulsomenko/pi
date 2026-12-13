@@ -12,9 +12,14 @@ build your own.
 - **`hello/`** — demo: a `/hello` command, a `greet` tool, a `session_start` notice. Proof that a local `.ts` extension loads.
 - **`rm-guard/`** — before pi runs a **destructive** bash command (`rm` and same-weight: `git reset --hard`, `git push --force`, `git clean -f`, `find -delete`, `dd`, `mv -f`, `chmod`/`chown -R`, `truncate -s0`, raw-disk redirects), it pauses for a **yes/no** confirm; `no` blocks the call. Always asks (no allow-list). Scope + rules live in `rm-guard/src/index.ts`.
 - **`search/`** — a `search` tool: web search via the self-hosted SearXNG
-  instance on a-smol-workstation (`http://127.0.0.1:8888`, managed by the
-  dotfiles' `modules/services/searxng.nix`). No external search API. Endpoint
-  precedence: `SEARXNG_URL` env → `searxngUrl` in pi settings → the default.
+  instance on a-workstation (managed by the dotfiles'
+  `modules/services/searxng.nix`). No external search API. Endpoint
+  precedence: `SEARXNG_URL` env → `searxngUrl` in pi settings →
+  the default (`http://127.0.0.1:8888`, for a local instance). Two clients:
+  `pi` defaults to the LAN address (`searxngUrl` in settings,
+  `http://192.168.1.100:8888`); `pi-tailscale` (dotfiles
+  `workstation-profile.nix`) sets `SEARXNG_URL=http://100.64.0.5:8888` for
+  away use. No fallback logic — pick the client for where you are.
   Options: `query` (required), `categories`, `language`, `timeRange`
   (day/week/month/year), `safeSearch` (0/1/2), `maxResults` (default 8).
   Core logic is dependency-free in `src/searx.ts`; tests (mocked HTTP):
