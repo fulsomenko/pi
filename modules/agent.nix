@@ -90,6 +90,24 @@ let
           { low = { reasoning_effort = \"low\"; }; high = { reasoning_effort = \"high\"; }; }.
         '';
       };
+      thinkingTokenBudgetField = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          Optional pi compat.thinkingTokenBudgetField: the request-body field
+          name pi uses to send a per-thinking-level TOKEN BUDGET (pi:
+          resolveClampedThinkingBudget; OpenAI-compatible APIs). When set, pi
+          sends { <field> = N } with N from pi's settings `thinkingBudgets`
+          (defaults: minimal=1024, low=2048, medium=8192, high=16384 tokens).
+          Use for endpoints that enforce a HARD thinking budget -- unlike
+          reasoning_effort, which is only a prompt hint the model may ignore.
+          For llama-server use "reasoning_budget_tokens" AND pair it with
+          samplingParams carrying the template's think markers
+          (reasoning_budget_start_tag / reasoning_budget_end_tags): the server
+          only arms its budget sampler when start AND end tags are present;
+          without them the field is accepted but NOT enforced.
+        '';
+      };
     };
   };
 
@@ -205,7 +223,17 @@ let
   #                                transcripts); "openai" sends `session_id`,
   #                                `x-client-request-id`, `x-session-affinity`.
   # We apply the same value to every model so dotfiles can flip one provider-
-  # level toggle instead of repeating the block per model.
+  # level toggle instead of repeating the block per model. Per-model knobs
+  # (e.g. thinkingTokenBudgetField) join the same compat object; empty -> omit.
+  modelCompat = m:
+    (lib.optionalAttrs cfg.sendSessionAffinityHeaders {
+      sendSessionAffinityHeaders = true;
+      sessionAffinityFormat = cfg.sessionAffinityFormat;
+    })
+    // lib.optionalAttrs (m.thinkingTokenBudgetField != null) {
+      inherit (m) thinkingTokenBudgetField;
+    };
+
   modelToJson = m:
     { id = m.id; }
     // lib.optionalAttrs (m.name != null) { name = m.name; }
@@ -215,10 +243,7 @@ let
     // lib.optionalAttrs (m.thinkingLevelMap != { }) { thinkingLevelMap = m.thinkingLevelMap; }
     // lib.optionalAttrs (m.samplingParams != { }) { samplingParams = m.samplingParams; }
     // lib.optionalAttrs (m.samplingParamsByThinkingLevel != { }) { inherit (m) samplingParamsByThinkingLevel; }
-    // lib.optionalAttrs cfg.sendSessionAffinityHeaders ({ compat = {
-         sendSessionAffinityHeaders = true;
-         sessionAffinityFormat = cfg.sessionAffinityFormat;
-       }; });
+    // lib.optionalAttrs (modelCompat m != { }) { compat = modelCompat m; };
 
   hasModels = cfg.models != [ ];
   # Plain store path (no lib.mkIf): it is interpolated into the activation
