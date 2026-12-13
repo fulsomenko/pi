@@ -60,7 +60,7 @@ let
       thinkingLevelMap = lib.mkOption {
         type = lib.types.attrsOf (lib.types.nullOr lib.types.str);
         default = { };
-        description = "Optional mapping from pi thinking levels (off/minimal/low/medium/high) to the value sent to the endpoint per level (pi: thinkingLevelMap); null marks a level unsupported. Needed when the endpoint accepts only a subset of level names, e.g. { off = \"none\"; high = \"xhigh\"; } for Ollama, which understands none/low/medium/xhigh.";
+        description = "Optional mapping from pi thinking levels (off/minimal/low/medium/high) to the value sent to the endpoint per level (pi: thinkingLevelMap); null marks a level unsupported. On openai-completions pi sends `reasoning_effort = thinkingLevelMap[level]` (or the raw pi level when unmapped) -- but note some backends accept the parameter without honoring it (Ollama's OpenAI-compat layer silently drops reasoning_effort, so /thinking is a no-op there regardless of this map).";
       };
       samplingParams = lib.mkOption {
         type = lib.types.attrsOf samplingValue;
@@ -74,10 +74,13 @@ let
           Optional per-thinking-level sampling param overrides (pi:
           samplingParamsByThinkingLevel, OpenAI-compatible APIs only). Keys are
           PI thinking levels (off/minimal/low/medium/high/xhigh/max), NOT
-          provider values -- this is the mechanism pi actually uses to control
-          thinking on openai-completions endpoints (resolveSamplingParams reads
-          samplingParamsByThinkingLevel[level], never thinkingLevelMap). E.g. for
-          a llama-server: { low = { reasoning_effort = \"low\"; }; high = { reasoning_effort = \"high\"; }; }.
+          provider values. pi always sends `reasoning_effort` derived from
+          thinkingLevelMap (or the raw pi level) on openai-completions, then
+          merges samplingParamsByThinkingLevel[level] ON TOP of the request
+          (resolveSamplingParams) -- use this map to clamp or reshape pi's
+          levels into what the endpoint's chat template accepts (e.g. a
+          llama-server whose --jinja template 400s on unknown effort names):
+          { low = { reasoning_effort = \"low\"; }; high = { reasoning_effort = \"high\"; }; }.
         '';
       };
     };
