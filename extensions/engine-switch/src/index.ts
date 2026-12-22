@@ -60,6 +60,37 @@ const HOLDER_ENGINE: Record<string, string> = {
   ollama: "ollama",
 };
 
+// Health endpoints per engine sub, for live load feedback. Keep in sync with
+// ENGINE_SERVICE / the ports in engine.sh.
+const ENGINE_HEALTH: Record<string, string> = {
+  llama: "http://127.0.0.1:18080/health",
+  ampere: "http://127.0.0.1:18082/health",
+  "vendor-iq4nl": "http://127.0.0.1:18084/health",
+  "vendor-q80": "http://127.0.0.1:18086/health",
+  ollama: "http://127.0.0.1:11437/api/version",
+};
+
+// `engine status` prints "services: <is-active per unit>" in this order;
+// used to tell "target is mid-cold-load (active)" from "target is down".
+const SERVICE_ORDER = [
+  "ollama",
+  "llama-server",
+  "llama-server-ampere",
+  "llama-server-vendor-iq4nl",
+  "llama-server-vendor-q80",
+];
+const SUB_SERVICE_INDEX: Record<string, number> = {
+  ollama: 0,
+  llama: 1,
+  ampere: 2,
+  "vendor-iq4nl": 3,
+  "vendor-q80": 4,
+};
+
+const ENGINE_HOST = process.env.ENGINE_HOST || "a-workstation";
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
 // engine switch_to waits up to 120s for the target's /health, plus stop calls
 // for the other four units; give it room but not forever.
 const ENGINE_TIMEOUT_MS = 240_000;
@@ -95,6 +126,62 @@ export default function (pi: ExtensionAPI) {
     ctx.ui.setStatus("engine", value);
   };
 
+  // Probe the target engine's health endpoint on the GPU box. Cheap (curl on
+  // localhost via ssh); used for live "still loading..." feedback.
+  const probeHealth = async (sub: string): Promise<boolean> => {
+    const url = ENGINE_HEALTH[sub];
+    if (!url) return false;
+    try {
+      const res = await pi.exec(
+        "ssh",
+        ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", ENGINE_HOST, `curl -s --max-time 2 -o /dev/null -w '%{http_code}' '${url}'`],
+        { timeout: 8_000 },
+      );
+      return res.code === 0 && /2../.test(res.stdout.trim());
+    } catch {
+      return false;
+    }
+  };
+
+  // Poll health until up or the deadline passes; reports progress via the
+  // footer status so a cold load is never a silent minute+.
+  const waitForHealth = async (
+    sub: string,
+    ctx: ExtensionContext,
+    startedAt: number,
+    deadlineMs: number,
+  ): Promise<boolean> => {
+    let probing = false;
+    let up = false;
+    const timer = setInterval(() => {
+      const secs = Math.round((Date.now() - startedAt) / 1000);
+      if (up) return;
+      setStatus(ctx, `${sub} loading... ${secs}s`);
+      if (!probing) {
+        probing = true;
+        void probeHealth(sub).then((ok) => {
+          probing = false;
+          if (ok && !up) {
+            up = true;
+            setStatus(ctx, `${sub}: UP (${secs}s)`);
+          }
+        });
+      }
+    }, 1_000);
+    try {
+      while (Date.now() - startedAt < deadlineMs) {
+        if (await probeHealth(sub)) {
+          up = true;
+          return true;
+        }
+        await sleep(2_000);
+      }
+      return false;
+    } finally {
+      clearInterval(timer);
+    }
+  };
+
   const runEngine = (
     sub: string,
     ctx: ExtensionContext,
@@ -102,17 +189,27 @@ export default function (pi: ExtensionAPI) {
   ): Promise<void> => {
     pendingSwitches++;
     setStatus(ctx, `switching to ${sub}...`);
-    ctx.ui.notify(`engine-switch (${reason}): handing the GPU to '${sub}' ...`, "info");
+    ctx.ui.notify(
+      `engine-switch (${reason}): handing the GPU to '${sub}' ... the model cold-loads in ~1-2 min; you'll be told when it's serving`,
+      "info",
+    );
     const task = switchChain.then(async () => {
+      const startedAt = Date.now();
       try {
-        const res = await pi.exec("engine", [sub], { timeout: ENGINE_TIMEOUT_MS });
-        if (res.code === 0) {
+        // Run the handoff and, in parallel, poll the target's health so the
+        // footer shows live progress instead of a silent minute+.
+        const [, execRes] = await Promise.all([
+          waitForHealth(sub, ctx, startedAt, ENGINE_TIMEOUT_MS - 30_000),
+          pi.exec("engine", [sub], { timeout: ENGINE_TIMEOUT_MS }),
+        ]);
+        const secs = Math.round((Date.now() - startedAt) / 1000);
+        if (execRes.code === 0) {
           setStatus(ctx, sub);
-          ctx.ui.notify(`engine-switch: '${sub}' is up`, "info");
+          ctx.ui.notify(`engine-switch: '${sub}' is serving (${secs}s)`, "info");
         } else {
           setStatus(ctx, `${sub} FAILED`);
           ctx.ui.notify(
-            `engine-switch: '${sub}' failed (exit ${res.code}): ${tail(res.stderr || res.stdout)}`,
+            `engine-switch: '${sub}' failed after ${secs}s (exit ${execRes.code}): ${tail(execRes.stderr || execRes.stdout)}`,
             "error",
           );
         }
@@ -161,7 +258,27 @@ export default function (pi: ExtensionAPI) {
     const holder = status.match(/engine: OK: (\S+) serving/)?.[1];
     const holderSub = holder ? HOLDER_ENGINE[holder] : undefined;
     if (holderSub === sub) return; // the right engine already holds the card
-    // Someone else holds the VRAM, or nothing healthy is serving: hand over.
+
+    // The target unit may be ACTIVE-but-still-cold-loading (e.g. a previous
+    // session's switch is in flight). Restarting it would throw away a minute
+    // of loading and strand the GPU twice over -- wait for its health first,
+    // and only take over if it never comes up.
+    const services = status.match(/^services: (.+)$/m)?.[1]?.trim().split(/\s+/) ?? [];
+    const idx = SUB_SERVICE_INDEX[sub];
+    if (idx !== undefined && services[idx] === "active") {
+      ctx.ui.notify(
+        `engine-switch: '${sub}' is already loading; waiting for it to serve before the first message ...`,
+        "info",
+      );
+      void (async () => {
+        const startedAt = Date.now();
+        const up = await waitForHealth(sub, ctx, startedAt, ENGINE_TIMEOUT_MS);
+        if (!up) void runEngine(sub, ctx, "session_start reconcile");
+      })();
+      return;
+    }
+
+    // Someone else holds the VRAM, or the target is down: hand over.
     // Not awaited -- session_start must not stall startup for the (~2 min)
     // cold load; before_provider_request gates the first request instead.
     void runEngine(sub, ctx, "session_start reconcile");
@@ -186,6 +303,7 @@ export default function (pi: ExtensionAPI) {
     if (engineMissing || pendingSwitches === 0) return;
     const provider = ctx.model?.provider;
     if (!provider || !PROVIDER_ENGINE[provider]) return; // remote API: irrelevant
+    ctx.ui.notify("engine-switch: waiting for the engine handoff to finish before sending ...", "info");
     await switchChain.catch(() => {});
   });
 
