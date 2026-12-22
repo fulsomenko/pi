@@ -1,0 +1,11 @@
+{
+  "name": "engine-guard",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Gate `engine <sub>` bash commands that would switch the GPU engine out from under pi behind a yes/no confirm.",
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  }
+}
