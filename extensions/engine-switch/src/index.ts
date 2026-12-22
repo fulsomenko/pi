@@ -32,6 +32,17 @@ import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-cod
 // starts the handoff in the background; the before_provider_request gate
 // holds the first request until the handoff settles.
 //
+// In-memory model preference (2026-12-22): all five engine providers serve
+// the same qwen4:35b-a3b weights, so cold-loading a different engine for the
+// same model is a ~1 min wait for nothing. Selections therefore go through
+// two guards before any handoff: (1) if the selected provider's engine is
+// already serving, do nothing -- re-selecting the active engine must not run
+// `engine <sub>` (whose restart semantics throw away a warm model); (2) if
+// another engine already holds the card and serves the SAME model id
+// (modelRegistry.find on the holder's provider only matches when the ids
+// agree), pi.setModel() redirects the selection to the holder instead.
+// Manual `/engine <sub>` always forces the handoff, bypassing both guards.
+//
 // a-workstation carries a scoped NOPASSWD sudoers rule (exact units + verbs,
 // see dotfiles a-workstation/a-workstation-specific.nix), so `engine`'s
 // stop/start calls work headless -- no password prompt, no tty needed.
@@ -50,6 +61,12 @@ const PROVIDER_ENGINE: Record<string, string> = {
   "llamampere-iq4nl": "vendor-iq4nl",
   "llamampere-q80": "vendor-q80",
 };
+
+// Reverse map: engine sub -> pi provider name (for redirecting a selection
+// onto whichever engine already holds the card).
+const SUB_PROVIDER: Record<string, string> = Object.fromEntries(
+  Object.entries(PROVIDER_ENGINE).map(([provider, sub]) => [sub, provider]),
+);
 
 // `engine status` verdict line "engine: OK: <holder> serving ..." -> sub.
 const HOLDER_ENGINE: Record<string, string> = {
@@ -116,6 +133,10 @@ export default function (pi: ExtensionAPI) {
   // system, or no ssh access to a-workstation), stop re-attempting on every
   // model selection -- notify once instead.
   let engineMissing = false;
+  // Re-entrancy guard: pi.setModel() fires model_select again (source "set").
+  // While a redirect is in flight, the model_select handler must not treat
+  // that re-fired event as a new selection.
+  let redirecting = false;
   // Serialized handoffs. Each runEngine() call chains onto switchChain and
   // returns its own promise; pendingSwitches counts queued+running switches
   // so before_provider_request can gate on "any handoff in progress".
@@ -124,6 +145,16 @@ export default function (pi: ExtensionAPI) {
 
   const setStatus = (ctx: ExtensionContext, value: string | undefined) => {
     ctx.ui.setStatus("engine", value);
+  };
+
+  // Which engine (if any) answers /health right now? One ssh round-trip, all
+  // five endpoints probed in parallel; only one can hold the card at a time.
+  const findHolderSub = async (): Promise<string | undefined> => {
+    const subs = Object.keys(ENGINE_HEALTH);
+    const results = await Promise.all(
+      subs.map(async (sub) => (await probeHealth(sub) ? sub : undefined)),
+    );
+    return results.find((s) => s !== undefined);
   };
 
   // Probe the target engine's health endpoint on the GPU box. Cheap (curl on
@@ -259,6 +290,36 @@ export default function (pi: ExtensionAPI) {
     const holderSub = holder ? HOLDER_ENGINE[holder] : undefined;
     if (holderSub === sub) return; // the right engine already holds the card
 
+    // Someone else holds the card. If they serve the SAME model id, redirect
+    // the restored selection onto their provider instead of cold-loading the
+    // restored engine for ~1 min to get the same weights.
+    const modelId = ctx.model?.id;
+    if (holderSub && modelId) {
+      const inMemory = ctx.modelRegistry?.find(SUB_PROVIDER[holderSub], modelId);
+      if (inMemory) {
+        redirecting = true;
+        void pi
+          .setModel(inMemory)
+          .then((ok) => {
+            redirecting = false;
+            if (ok) {
+              ctx.ui.notify(
+                `engine-switch: '${holderSub}' already has ${modelId} in memory -- using it instead of cold-loading '${sub}'`,
+                "info",
+              );
+            } else {
+              // Redirect failed (auth etc.): fall through to the normal handoff.
+              void runEngine(sub, ctx, "session_start reconcile");
+            }
+          })
+          .catch(() => {
+            redirecting = false;
+            void runEngine(sub, ctx, "session_start reconcile");
+          });
+        return;
+      }
+    }
+
     // The target unit may be ACTIVE-but-still-cold-loading (e.g. a previous
     // session's switch is in flight). Restarting it would throw away a minute
     // of loading and strand the GPU twice over -- wait for its health first,
@@ -285,13 +346,58 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("model_select", async (event, ctx) => {
-    if (!auto || engineMissing) return;
+    if (!auto || engineMissing || redirecting) return;
     const sub = PROVIDER_ENGINE[event.model.provider];
     if (!sub) return; // provider has no engine of its own (e.g. remote APIs)
+
+    // Guard 1: the selected engine is already serving -- nothing to hand off.
+    // Without this, re-selecting (or Ctrl+P cycling back onto) the active
+    // engine would run `engine <sub>`, whose restart semantics throw away a
+    // warm model for a ~1 min cold load.
+    if (await probeHealth(sub)) {
+      setStatus(ctx, sub);
+      return;
+    }
+
+    // Guard 2: another engine already holds the card and serves the SAME
+    // model id -- select that provider instead of cold-loading the same
+    // weights for a minute. modelRegistry.find on the holder's provider only
+    // matches when the model ids agree, so a genuinely different model (e.g.
+    // a qwen3.8 tier under ollama) still falls through to the cold load.
+    const holder = await findHolderSub();
+    if (holder && holder !== sub) {
+      const inMemory = ctx.modelRegistry?.find(SUB_PROVIDER[holder], event.model.id);
+      if (inMemory) {
+        redirecting = true;
+        void pi
+          .setModel(inMemory)
+          .then((ok) => {
+            redirecting = false;
+            if (ok) {
+              ctx.ui.notify(
+                `engine-switch: '${holder}' already has ${event.model.id} in memory -- using it instead of cold-loading '${sub}'`,
+                "info",
+              );
+            } else {
+              // Redirect failed (auth etc.): cold-load the selected engine.
+              const reason = event.source === "cycle" ? "Ctrl+P" : "/model";
+              void runEngine(sub, ctx, reason);
+            }
+          })
+          .catch(() => {
+            redirecting = false;
+            const reason = event.source === "cycle" ? "Ctrl+P" : "/model";
+            void runEngine(sub, ctx, reason);
+          });
+        return;
+      }
+    }
+
+    // Guard 3: cold-load the selected engine. Awaited on purpose: pi
+    // completes the model selection only after the target engine's /health
+    // passes, so no request can land in the handoff window. The TUI keeps
+    // rendering; progress is in the footer.
     const reason = event.source === "cycle" ? "Ctrl+P" : "/model";
-    // Awaited on purpose: pi completes the model selection only after the
-    // target engine's /health passes, so no request can land in the
-    // handoff window. The TUI keeps rendering; progress is in the footer.
     await runEngine(sub, ctx, reason);
   });
 
