@@ -37,10 +37,15 @@ import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-cod
 // same model is a ~1 min wait for nothing. Selections therefore go through
 // two guards before any handoff: (1) if the selected provider's engine is
 // already serving, do nothing -- re-selecting the active engine must not run
-// `engine <sub>` (whose restart semantics throw away a warm model); (2) if
-// another engine already holds the card and serves the SAME model id
-// (modelRegistry.find on the holder's provider only matches when the ids
-// agree), pi.setModel() redirects the selection to the holder instead.
+// `engine <sub>` (whose restart semantics throw away a warm model); (2) for
+// NON-EXPLICIT selections only (source "restore"), if another engine already
+// holds the card and serves the SAME model id (modelRegistry.find on the
+// holder's provider only matches when the ids agree), pi.setModel() redirects
+// the selection to the holder instead. EXPLICIT picks -- the /model picker
+// (source "set") and Ctrl+P cycling (source "cycle") -- are ALWAYS honored:
+// the four llama providers serve the same weights but DIFFERENT engine builds
+// (quant provenance, PLE/drafter), so an explicit provider choice is often a
+// deliberate engine comparison and must not be second-guessed (2026-12-29).
 // Manual `/engine <sub>` always forces the handoff, bypassing both guards.
 //
 // a-workstation carries a scoped NOPASSWD sudoers rule (exact units + verbs,
@@ -359,13 +364,17 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    // Guard 2: another engine already holds the card and serves the SAME
-    // model id -- select that provider instead of cold-loading the same
-    // weights for a minute. modelRegistry.find on the holder's provider only
-    // matches when the model ids agree, so a genuinely different model (e.g.
-    // a qwen3.8 tier under ollama) still falls through to the cold load.
+    // Guard 2: NON-EXPLICIT selections only (session "restore"). If another
+    // engine already holds the card and serves the SAME model id, select that
+    // provider instead of cold-loading the same weights for a minute.
+    // modelRegistry.find on the holder's provider only matches when the model
+    // ids agree, so a genuinely different model (e.g. a qwen3.8 tier under
+    // ollama) still falls through to the cold load. Explicit /model ("set")
+    // and Ctrl+P ("cycle") picks are deliberate -- the same model id on a
+    // different engine is an engine comparison -- so they skip this guard.
+    const explicit = event.source === "set" || event.source === "cycle";
     const holder = await findHolderSub();
-    if (holder && holder !== sub) {
+    if (!explicit && holder && holder !== sub) {
       const inMemory = ctx.modelRegistry?.find(SUB_PROVIDER[holder], event.model.id);
       if (inMemory) {
         redirecting = true;
