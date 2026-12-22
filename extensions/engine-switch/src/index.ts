@@ -32,6 +32,15 @@ import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-cod
 // starts the handoff in the background; the before_provider_request gate
 // holds the first request until the handoff settles.
 //
+// Self-healing health gate (2026-12-29): the engine serving pi's CURRENT
+// provider can die or be handed off OUTSIDE pi -- e.g. `engine ampere` typed
+// in a shell, another session switching, or an agent running `engine ...`
+// via its bash tool (the "bricked conversation" of 2026-12-29: every request
+// 502'd with backend_unreachable and nothing recovered, because model_select
+// and session_start never fire again). before_provider_request now probes
+// the current provider's engine (TTL-cached, edge-triggered) and, on the
+// ok -> down transition, restarts it and holds the request until it serves.
+//
 // In-memory model preference (2026-12-22): all five engine providers serve
 // the same qwen4:35b-a3b weights, so cold-loading a different engine for the
 // same model is a ~1 min wait for nothing. Selections therefore go through
@@ -118,6 +127,9 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const ENGINE_TIMEOUT_MS = 240_000;
 // `engine status` is a quick nvidia-smi/systemctl probe; don't stall startup.
 const STATUS_TIMEOUT_MS = 30_000;
+// Min interval between health-gate probes in before_provider_request, so the
+// self-heal check costs at most one ssh curl per TTL window, not per request.
+const HEALTH_GATE_TTL_MS = 10_000;
 
 const errMessage = (err: unknown): string =>
   err instanceof Error ? err.message : String(err);
@@ -147,6 +159,10 @@ export default function (pi: ExtensionAPI) {
   // so before_provider_request can gate on "any handoff in progress".
   let switchChain: Promise<void> = Promise.resolve();
   let pendingSwitches = 0;
+  // Health-gate state: when the current provider's engine was last probed and
+  // whether it answered. `undefined` = never probed this session.
+  let lastHealthCheck = 0;
+  let lastHealthOk: boolean | undefined;
 
   const setStatus = (ctx: ExtensionContext, value: string | undefined) => {
     ctx.ui.setStatus("engine", value);
@@ -411,15 +427,44 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("before_provider_request", async (_event, ctx) => {
-    // Gate: hold provider requests while a handoff is in progress (only
+    if (engineMissing) return;
+    const provider = ctx.model?.provider;
+    const sub = provider ? PROVIDER_ENGINE[provider] : undefined;
+    if (!sub) return; // remote API: irrelevant
+
+    // Gate 1: hold provider requests while a handoff is in progress (only
     // reachable via the session_start reconcile, which deliberately does
     // not block startup). Without this the first message would eat the
     // proxy's backend_unreachable 502 mid-cold-load.
-    if (engineMissing || pendingSwitches === 0) return;
-    const provider = ctx.model?.provider;
-    if (!provider || !PROVIDER_ENGINE[provider]) return; // remote API: irrelevant
-    ctx.ui.notify("engine-switch: waiting for the engine handoff to finish before sending ...", "info");
-    await switchChain.catch(() => {});
+    if (pendingSwitches > 0) {
+      ctx.ui.notify("engine-switch: waiting for the engine handoff to finish before sending ...", "info");
+      await switchChain.catch(() => {});
+      if (engineMissing) return;
+    }
+
+    // Gate 2 (self-heal): the engine serving the CURRENT provider may have
+    // died or been handed off outside pi (manual `engine <x>`, another
+    // session, or an agent's bash tool). Probe on a TTL and, on the
+    // ok -> down transition, restart the current provider's engine and hold
+    // the request until it serves. Edge-triggered: while the engine stays
+    // down (or the box is unreachable) we do NOT re-fire, so a dead ssh
+    // endpoint can't cause a restart storm -- it re-arms once the engine
+    // is seen healthy again or the user switches models manually.
+    const now = Date.now();
+    if (now - lastHealthCheck < HEALTH_GATE_TTL_MS) return;
+    lastHealthCheck = now;
+    const ok = await probeHealth(sub);
+    const prev = lastHealthOk;
+    lastHealthOk = ok;
+    if (!ok && prev !== false) {
+      ctx.ui.notify(
+        `engine-switch: '${sub}' stopped serving (switched or died outside pi?) -- restarting it, first message will wait ...`,
+        "warning",
+      );
+      await runEngine(sub, ctx, "health-gate");
+      lastHealthOk = true; // re-arm the probe; runEngine notifies success/failure
+      lastHealthCheck = Date.now();
+    }
   });
 
   pi.registerCommand("engine", {
