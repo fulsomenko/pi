@@ -1,0 +1,10 @@
+{
+  "name": "engine-switch",
+  "version": "0.1.0",
+  "private": true,
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  }
+}
