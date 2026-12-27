@@ -1,10 +1,11 @@
 import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-// The five inference engines on a-workstation are an either/or on the one GPU
+// The inference engines on a-workstation are an either/or on the one GPU
 // (each llama-server unit VRAM-gates on the others being down). pi's /model
-// picker already lists models from all of them (ollama, llamacpp,
-// llamampere, llamampere-iq4nl, llamampere-q80), but selecting a model used to
-// leave the operator to run `engine <x>` by hand in another terminal.
+// picker lists models from all of them (ollama, llamacpp, llamampere,
+// llamampere-iq4nl, llamampere-q80, llamampere-nemotron,
+// llamampere-nemotron-4b), but selecting a model used to leave the operator
+// to run `engine <x>` by hand in another terminal.
 //
 // This extension closes the loop: on `model_select` it runs the `engine`
 // script (dotfiles scripts/engine/engine.sh, on PATH via the scripts system)
@@ -52,9 +53,11 @@ import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-cod
 // holder's provider only matches when the ids agree), pi.setModel() redirects
 // the selection to the holder instead. EXPLICIT picks -- the /model picker
 // (source "set") and Ctrl+P cycling (source "cycle") -- are ALWAYS honored:
-// the four llama providers serve the same weights but DIFFERENT engine builds
-// (quant provenance, PLE/drafter), so an explicit provider choice is often a
-// deliberate engine comparison and must not be second-guessed (2026-12-29).
+// the Qwen4 llama providers serve the same weights but DIFFERENT engine
+// builds (quant provenance, PLE/drafter), so an explicit provider choice is
+// often a deliberate engine comparison and must not be second-guessed
+// (2026-12-29). The two nemotron providers serve DIFFERENT weights, so guard
+// 2's id-match can never bounce a pick between a nemotron and a Qwen4 engine.
 // Manual `/engine <sub>` always forces the handoff, bypassing both guards.
 //
 // a-workstation carries a scoped NOPASSWD sudoers rule (exact units + verbs,
@@ -74,6 +77,8 @@ const PROVIDER_ENGINE: Record<string, string> = {
   llamampere: "ampere",
   "llamampere-iq4nl": "vendor-iq4nl",
   "llamampere-q80": "vendor-q80",
+  "llamampere-nemotron": "nemotron",
+  "llamampere-nemotron-4b": "nemotron-4b",
 };
 
 // Reverse map: engine sub -> pi provider name (for redirecting a selection
@@ -88,6 +93,8 @@ const HOLDER_ENGINE: Record<string, string> = {
   llamampere: "ampere",
   "vendor-iq4nl": "vendor-iq4nl",
   "vendor-q80": "vendor-q80",
+  nemotron: "nemotron",
+  "nemotron-4b": "nemotron-4b",
   ollama: "ollama",
 };
 
@@ -98,17 +105,22 @@ const ENGINE_HEALTH: Record<string, string> = {
   ampere: "http://127.0.0.1:18082/health",
   "vendor-iq4nl": "http://127.0.0.1:18084/health",
   "vendor-q80": "http://127.0.0.1:18086/health",
+  nemotron: "http://127.0.0.1:18088/health",
+  "nemotron-4b": "http://127.0.0.1:18090/health",
   ollama: "http://127.0.0.1:11437/api/version",
 };
 
 // `engine status` prints "services: <is-active per unit>" in this order;
 // used to tell "target is mid-cold-load (active)" from "target is down".
+// Must match the `systemctl is-active` order engine.sh's status prints.
 const SERVICE_ORDER = [
   "ollama",
   "llama-server",
   "llama-server-ampere",
   "llama-server-vendor-iq4nl",
   "llama-server-vendor-q80",
+  "llama-server-nemotron",
+  "llama-server-nemotron-4b",
 ];
 const SUB_SERVICE_INDEX: Record<string, number> = {
   ollama: 0,
@@ -116,6 +128,8 @@ const SUB_SERVICE_INDEX: Record<string, number> = {
   ampere: 2,
   "vendor-iq4nl": 3,
   "vendor-q80": 4,
+  nemotron: 5,
+  "nemotron-4b": 6,
 };
 
 const ENGINE_HOST = process.env.ENGINE_HOST || "a-workstation";
@@ -469,7 +483,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerCommand("engine", {
     description:
-      "Inference engine: /engine [status | <sub> | auto on|off] (sub: ollama llama ampere vendor-iq4nl vendor-q80)",
+      "Inference engine: /engine [status | <sub> | auto on|off] (sub: ollama llama ampere vendor-iq4nl vendor-q80 nemotron nemotron-4b)",
     handler: async (args, ctx) => {
       const [cmd, arg] = (args || "").trim().split(/\s+/);
 
@@ -490,7 +504,7 @@ export default function (pi: ExtensionAPI) {
       const sub = PROVIDER_ENGINE[cmd ?? ""] ?? (cmd ? (Object.values(PROVIDER_ENGINE).includes(cmd) ? cmd : undefined) : undefined);
       if (cmd && !sub) {
         ctx.ui.notify(
-          `engine: unknown '${cmd}' (ollama | llama | ampere | vendor-iq4nl | vendor-q80 | status | auto on|off)`,
+          `engine: unknown '${cmd}' (ollama | llama | ampere | vendor-iq4nl | vendor-q80 | nemotron | nemotron-4b | status | auto on|off)`,
           "warning",
         );
         return;

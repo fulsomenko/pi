@@ -15,8 +15,8 @@ import type { ExtensionAPI, ToolCallEvent } from "@earendil-works/pi-coding-agen
  *
  * Scope:
  * - Only the `engine` command with a SWITCHING subcommand (ollama, llama,
- *   ampere, vendor-iq4nl, vendor-q80, tune) is gated. Read-only uses
- *   (`engine`, `engine status`, `engine bench`) pass through.
+ *   ampere, vendor-iq4nl, vendor-q80, nemotron, nemotron-4b, tune) is gated.
+ *   Read-only uses (`engine`, `engine status`, `engine bench`) pass through.
  * - A switch to the engine pi is ALREADY talking to (current provider's
  *   engine) is a no-op handoff-wise and passes through.
  * - Everything else pauses on a yes/no confirm (`ctx.ui.confirm`); "no"
@@ -37,13 +37,16 @@ const PROVIDER_ENGINE: Record<string, string> = {
   llamampere: "ampere",
   "llamampere-iq4nl": "vendor-iq4nl",
   "llamampere-q80": "vendor-q80",
+  "llamampere-nemotron": "nemotron",
+  "llamampere-nemotron-4b": "nemotron-4b",
 };
 
 // Subcommands that perform a handoff (stop the current engine, cold-load
 // another). `tune` is included: it stops ollama for the sweep and spins up
 // manual llama-servers. `status`/`bench`/no-arg are read-only and NOT here.
 const SWITCHING_SUBS = new Set([
-  "ollama", "llama", "ampere", "vendor-iq4nl", "vendor-q80", "tune",
+  "ollama", "llama", "ampere", "vendor-iq4nl", "vendor-q80",
+  "nemotron", "nemotron-4b", "tune",
 ]);
 
 // Words to skip before finding the leading command (wrappers, not the
