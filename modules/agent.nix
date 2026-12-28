@@ -5,6 +5,10 @@
 #             compatible endpoint".
 #           - mcp.json: user-level MCP servers. See pi docs/mcp.md, "Configure
 #             servers".
+#           - extensions (pi.agent.extensions): extension directories symlinked
+#             into <agent-dir>/extensions/ for pi's global auto-discovery (pi
+#             docs/extensions.md, "Extension Locations") -- no settings.json
+#             edits, no double-loading.
 #           - tailnet variant (pi.agent.tailnetVariant): a SECOND agent dir
 #             (~/.pi/agent-tailscale) carrying tailnet endpoint URLs, with
 #             auth/settings/sessions/prompts symlinked from the primary dir so
@@ -22,6 +26,7 @@
 #           pi.agent.models
 #           pi.agent.extraProviders
 #           pi.agent.prompts
+#           pi.agent.extensions
 #           pi.agent.sendSessionAffinityHeaders
 #           pi.agent.sessionAffinityFormat
 #           pi.agent.mcpServers
@@ -333,6 +338,18 @@ let
     + "---\n"
     + p.body;
 
+  # Extension directories to activate. Each is symlinked into the user's
+  # agent extensions dir under its basename (pi auto-discovers
+  # <agent-dir>/extensions/<dir> with index.ts or a package.json manifest,
+  # docs/extensions.md). Store paths (e.g. "${inputs.pi}/extensions/hello")
+  # are fine: extensions are read-only at runtime and write their state under
+  # the agent dir, never next to themselves.
+  hasExtensions = cfg.extensions != [ ];
+  extensionLinkLines = lib.concatStringsSep "\n" (map (e: ''
+    ln -sfn ${e} "${home}/.pi/agent/extensions/${baseNameOf e}"
+    chown -h ${cfg.user} "${home}/.pi/agent/extensions/${baseNameOf e}"
+  '') cfg.extensions);
+
   hasPrompts = cfg.prompts != { };
   # A store *directory* whose direct children are the template files. Pi loads
   # direct `.md` children of the prompts dir (docs/prompt-templates.md), so the
@@ -471,6 +488,17 @@ in
       description = "Prompt templates installed into the user's pi agent directory; each key becomes a / slash command.";
     };
 
+    # Extension directories -> <agent-dir>/extensions/<basename> symlinks,
+    # which pi auto-discovers globally (pi docs/extensions.md). Declare them
+    # in the flake (e.g. map (n: "${inputs.pi}/extensions/${n}") [ ... ]) and
+    # list the ones to activate in the host config. CAVEAT: removing an entry
+    # does NOT prune a previously installed symlink -- delete it by hand (or
+    # re-switch) if you retire an extension.
+    extensions = lib.types.listOf lib.types.str;
+    default = [ ];
+    example = [ "''${inputs.pi}/extensions/engine-switch" ];
+    description = "Extension directories symlinked into the user's pi agent extensions dir for auto-discovery.";
+
     # User-level MCP servers -> ~/.pi/agent/mcp.json (pi docs/mcp.md).
     # Map: server name -> server config. Names may contain only letters,
     # digits, _ and -; each server needs a command (stdio) or a url (http).
@@ -586,6 +614,14 @@ in
         ln -sfn ${promptsDir} "${home}/.pi/agent/prompts"
         chown -h ${cfg.user} "${home}/.pi/agent/prompts"
       ''}
+      ${lib.optionalString hasExtensions ''
+        # Auto-discovered extensions: link each declared directory under
+        # <agent-dir>/extensions/ (docs/extensions.md). -n: replace an existing
+        # symlink-to-dir instead of nesting inside it.
+        mkdir -p "${home}/.pi/agent/extensions"
+        chown ${cfg.user} "${home}/.pi/agent/extensions"
+        ${extensionLinkLines}
+      ''}
       ${lib.optionalString hasVariant ''
         # Tailnet variant dir: endpoint-swapped models.json/mcp.json, plus
         # symlinks for the state that must stay shared (auth, settings,
@@ -604,6 +640,12 @@ in
         ${lib.optionalString hasPrompts ''
           ln -sfn ${promptsDir} "${home}/.pi/${variantDirName}/prompts"
           chown -h ${cfg.user} "${home}/.pi/${variantDirName}/prompts"
+        ''}
+        ${lib.optionalString hasExtensions ''
+          # Same extensions as the primary dir -- share the whole directory.
+          mkdir -p "${home}/.pi/agent/extensions"
+          ln -sfn "${home}/.pi/agent/extensions" "${home}/.pi/${variantDirName}/extensions"
+          chown -h ${cfg.user} "${home}/.pi/${variantDirName}/extensions"
         ''}
         ln -sfn "${home}/.pi/agent/auth.json" "${home}/.pi/${variantDirName}/auth.json"
         chown -h ${cfg.user} "${home}/.pi/${variantDirName}/auth.json"
