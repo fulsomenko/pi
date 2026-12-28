@@ -496,7 +496,7 @@ in
     # re-switch) if you retire an extension.
     extensions = lib.types.listOf lib.types.str;
     default = [ ];
-    example = [ "''${inputs.pi}/extensions/engine-switch" ];
+    example = [ "''\${inputs.pi}/extensions/engine-switch" ];
     description = "Extension directories symlinked into the user's pi agent extensions dir for auto-discovery.";
 
     # User-level MCP servers -> ~/.pi/agent/mcp.json (pi docs/mcp.md).
