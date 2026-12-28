@@ -55,10 +55,27 @@ nix run .#pi          # run pi  (same as `nix run .#default`)
 nix build .#pi        # build the pi package
 ```
 
-## Activate an extension (verified)
+## Activate an extension
 
-Simplest, and what `pi list` shows: install the extension directory into pi's
-user settings so it loads in every run:
+**Declarative (preferred on NixOS hosts):** the consuming system config sets
+`pi.agent.extensions` (module: `modules/agent.nix`, imported as
+`inputs.pi.nixosModules.agent`). Each entry is a path to an extension
+directory; at switch it is symlinked into `~/.pi/agent/extensions/`, which pi
+auto-discovers globally (pi `docs/extensions.md`). Example from the dotfiles
+host config:
+
+```nix
+pi.agent.extensions = map (name: "${inputs.pi}/extensions/${name}") [
+  "hello" "engine-switch" "simple_subagent"
+];
+```
+
+Caveats: store paths are immutable — editing an extension means commit +
+rebuild. Removing an entry does not prune an old symlink (delete by hand).
+Don't also `pi install` the same directory: it would load twice.
+
+**Ad-hoc (quick tests, what `pi list` shows):** install the extension
+directory into pi's user settings so it loads in every run:
 
 ```
 pi install /home/max/pi/extensions/hello   # register it
