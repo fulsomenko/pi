@@ -64,10 +64,26 @@ import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-cod
 // see dotfiles a-workstation/a-workstation-specific.nix), so `engine`'s
 // stop/start calls work headless -- no password prompt, no tty needed.
 //
+// Send-time unload guard (2026-12-31): hopping between pi sessions whose
+// providers sit on DIFFERENT engines, sending a message in session A
+// (engine X) while engine Y holds the GPU makes the health gate unload Y
+// and cold-load X -- usually by accident. The `input` handler intercepts
+// the first interactive message that would cause exactly that handoff and
+// asks first:
+//   - Switch: run the handoff now (awaited), then send.
+//   - Send via <holder>: offered only when the holder serves the SAME
+//     model id (same weights); redirects the session onto the holder's
+//     provider and sends -- nothing is unloaded.
+//   - Cancel / Esc: drop the send and put the text back in the editor.
+// Toggled with `/engine guard on|off` (persisted like `auto`). Skipped in
+// print/JSON mode (no UI to ask), for extension-injected input, and for
+// providers that have no engine of their own (remote APIs).
+//
 // Commands:
 //   /engine                 show engine status
 //   /engine <sub|provider>  switch manually (e.g. `engine llama`, `ollama`)
 //   /engine auto [on|off]   toggle auto-switch on model_select (persisted)
+//   /engine guard [on|off]  toggle the send-time unload guard (persisted)
 
 // pi provider name -> `engine` subcommand. Keep in sync with
 // ai.llamaServer.instances in dotfiles and ENGINE_SERVICE in engine.sh.
@@ -160,6 +176,23 @@ export default function (pi: ExtensionAPI) {
   // Auto-switch on model_select. ON by default; toggled with
   // `/engine auto on|off`, persisted per session via appendEntry.
   let auto = true;
+  // Send-time unload guard (see header). ON by default; `/engine guard
+  // on|off`, persisted alongside `auto` in the same appendEntry record.
+  let guard = true;
+  // TTL cache for the input guard's holder probe (findHolderSub is 7
+  // parallel ssh curls; don't pay that on every message). Invalidated on
+  // a successful handoff.
+  let cachedHolder: { value: string | undefined; at: number } | undefined;
+  const HOLDER_CACHE_TTL_MS = 5_000;
+  const getHolder = async (): Promise<string | undefined> => {
+    const now = Date.now();
+    if (cachedHolder && now - cachedHolder.at < HOLDER_CACHE_TTL_MS) {
+      return cachedHolder.value;
+    }
+    const value = await findHolderSub();
+    cachedHolder = { value, at: now };
+    return value;
+  };
   // Once `engine` turns out to be missing (pi on a host without the scripts
   // system, or no ssh access to a-workstation), stop re-attempting on every
   // model selection -- notify once instead.
@@ -271,6 +304,8 @@ export default function (pi: ExtensionAPI) {
         const secs = Math.round((Date.now() - startedAt) / 1000);
         if (execRes.code === 0) {
           setStatus(ctx, sub);
+          // The GPU holder changed; refresh the input guard's cache.
+          cachedHolder = { value: sub, at: Date.now() };
           ctx.ui.notify(`engine-switch: '${sub}' is serving (${secs}s)`, "info");
         } else {
           setStatus(ctx, `${sub} FAILED`);
@@ -300,7 +335,9 @@ export default function (pi: ExtensionAPI) {
     try {
       for (const entry of ctx.sessionManager.getEntries()) {
         if (entry.type === "custom" && entry.customType === "engine-switch") {
-          auto = (entry.data as { auto?: boolean } | undefined)?.auto !== false;
+          const data = entry.data as { auto?: boolean; guard?: boolean } | undefined;
+          auto = data?.auto !== false;
+          guard = data?.guard !== false;
         }
       }
     } catch {
@@ -440,6 +477,75 @@ export default function (pi: ExtensionAPI) {
     await runEngine(sub, ctx, reason);
   });
 
+  // Send-time unload guard: intercept interactive input that would hand
+  // the GPU from the current holder to this session's engine, and ask
+  // before anything is unloaded. See the header for the option semantics.
+  pi.on("input", async (event, ctx) => {
+    if (!guard || engineMissing || !ctx.hasUI) return; // nothing to ask / no engine tooling
+    if (event.source === "extension") return; // don't guard extension-injected sends
+    const provider = ctx.model?.provider;
+    const sub = provider ? PROVIDER_ENGINE[provider] : undefined;
+    if (!sub) return; // remote API: no handoff possible
+    const holder = await getHolder();
+    // Nothing is loaded, or this session's engine already holds the card:
+    // sending would not unload anything.
+    if (!holder || holder === sub) return;
+
+    // "Send via holder" is only offered when the holder serves the SAME
+    // model id -- different weights (e.g. a nemotron holder vs a Qwen4
+    // session) would silently answer with the wrong model.
+    const modelId = ctx.model?.id;
+    const holderModel = modelId && ctx.modelRegistry
+      ? ctx.modelRegistry.find(SUB_PROVIDER[holder], modelId)
+      : undefined;
+
+    const switchLabel = `Switch to ${sub} (unload ${holder}, cold-load ~1-2 min)`;
+    const cancelLabel = "Cancel (keep message in the input)";
+    const options = holderModel
+      ? [switchLabel, `Send via ${holder} (already loaded, same model)`, cancelLabel]
+      : [switchLabel, cancelLabel];
+
+    const choice = await ctx.ui.select(
+      `Engine handoff: '${holder}' holds the GPU, this session uses '${sub}'. Sending now would unload '${holder}'.`,
+      options,
+    );
+
+    const cancel = () => {
+      // Esc or Cancel: drop the send, keep the message in the editor.
+      // (Attached images cannot be restored to the editor -- text only.)
+      ctx.ui.setEditorText(event.text);
+      ctx.ui.notify("engine-switch: send cancelled; message kept in the input", "info");
+      return { action: "handled" } as const;
+    };
+    if (choice === undefined || choice === cancelLabel) return cancel();
+
+    if (holderModel && choice === options[1]) {
+      // Send via the already-loaded engine: redirect this session onto the
+      // holder's provider (same model id), like the session_start guard.
+      // The re-fired model_select is suppressed by `redirecting`; the
+      // holder is already serving, so no handoff happens.
+      redirecting = true;
+      let ok = false;
+      try {
+        ok = await pi.setModel(holderModel);
+      } catch {
+        ok = false;
+      } finally {
+        redirecting = false;
+      }
+      if (!ok) {
+        ctx.ui.notify("engine-switch: redirect to holder failed; message kept in the input", "warning");
+        return cancel();
+      }
+      return { action: "continue" };
+    }
+
+    // Switch: perform the handoff now (awaited, like model_select guard 3)
+    // so the message only goes out once the target engine serves.
+    await runEngine(sub, ctx, "input guard");
+    return { action: "continue" };
+  });
+
   pi.on("before_provider_request", async (_event, ctx) => {
     if (engineMissing) return;
     const provider = ctx.model?.provider;
@@ -483,20 +589,25 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerCommand("engine", {
     description:
-      "Inference engine: /engine [status | <sub> | auto on|off] (sub: ollama llama ampere vendor-iq4nl vendor-q80 nemotron nemotron-4b)",
+      "Inference engine: /engine [status | <sub> | auto on|off | guard on|off] (sub: ollama llama ampere vendor-iq4nl vendor-q80 nemotron nemotron-4b)",
     handler: async (args, ctx) => {
       const [cmd, arg] = (args || "").trim().split(/\s+/);
 
-      if (cmd === "auto") {
-        const next = arg === "on" ? true : arg === "off" ? false : !auto;
-        auto = next;
+      if (cmd === "auto" || cmd === "guard") {
+        const current = cmd === "auto" ? auto : guard;
+        const next = arg === "on" ? true : arg === "off" ? false : !current;
+        if (cmd === "auto") auto = next;
+        else guard = next;
         try {
-          pi.appendEntry("engine-switch", { auto });
+          pi.appendEntry("engine-switch", { auto, guard });
         } catch {
           // No session (print/json mode) -- state still applies for this process.
         }
-        setStatus(ctx, auto ? undefined : "engine auto: off");
-        ctx.ui.notify(`engine-switch: auto-switch ${auto ? "ON" : "OFF"}`, "info");
+        if (cmd === "auto") setStatus(ctx, auto ? undefined : "engine auto: off");
+        ctx.ui.notify(
+          `engine-switch: ${cmd === "auto" ? "auto-switch" : "send guard"} ${next ? "ON" : "OFF"}`,
+          "info",
+        );
         return;
       }
 
