@@ -5,6 +5,9 @@
 #             compatible endpoint".
 #           - mcp.json: user-level MCP servers. See pi docs/mcp.md, "Configure
 #             servers".
+#           - AGENTS.md (pi.agent.agentsMd): user-level instruction file loaded
+#             by pi in EVERY working directory (pi docs/configuration.md, "Agent
+#             directory"); also symlinked into the tailnet variant dir.
 #           - extensions (pi.agent.extensions): extension directories symlinked
 #             into <agent-dir>/extensions/ for pi's global auto-discovery (pi
 #             docs/extensions.md, "Extension Locations") -- no settings.json
@@ -26,6 +29,7 @@
 #           pi.agent.models
 #           pi.agent.extraProviders
 #           pi.agent.prompts
+#           pi.agent.agentsMd
 #           pi.agent.extensions
 #           pi.agent.sendSessionAffinityHeaders
 #           pi.agent.sessionAffinityFormat
@@ -293,6 +297,12 @@ let
     // lib.optionalAttrs (s.exposure != null) { exposure = s.exposure; }
     // lib.optionalAttrs (s.toolExposure != null) { toolExposure = s.toolExposure; };
 
+  # User-level AGENTS.md: pi loads <agent-dir>/AGENTS.md as instructions that
+  # apply across all working directories (docs/configuration.md). Null = no
+  # file managed (an existing hand-written one is left untouched).
+  hasAgentsMd = cfg.agentsMd != null;
+  agentsMdFile = pkgs.writeText "pi-agents.md" cfg.agentsMd;
+
   hasMcp = cfg.mcpServers != { };
   mcpJson = pkgs.writeText "pi-mcp.json" (builtins.toJSON {
     mcpServers = lib.mapAttrs (name: server: serverToJson server) cfg.mcpServers;
@@ -501,6 +511,17 @@ in
       description = "Extension directories symlinked into the user's pi agent extensions dir for auto-discovery.";
     };
 
+    # User-level instruction file -> ~/.pi/agent/AGENTS.md. Pi discovers it in
+    # the agent directory and applies it in every working directory (pi
+    # docs/configuration.md, context files) -- the home/root-level place to
+    # declare cross-project coding policy for every pi agent on this machine.
+    # Also symlinked into the tailnet variant dir so both clients share it.
+    agentsMd = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Contents of ~/.pi/agent/AGENTS.md (user instructions applied across all working directories). Null = do not manage the file.";
+    };
+
     # User-level MCP servers -> ~/.pi/agent/mcp.json (pi docs/mcp.md).
     # Map: server name -> server config. Names may contain only letters,
     # digits, _ and -; each server needs a command (stdio) or a url (http).
@@ -598,9 +619,13 @@ in
     # during activation (the same pattern used for other per-home agent
     # config). Each file is only touched if its data is actually configured.
     system.activationScripts.piAgent = ''
-      ${lib.optionalString (hasModels || hasMcp || hasPrompts) ''
+      ${lib.optionalString (hasModels || hasMcp || hasPrompts || hasAgentsMd) ''
         mkdir -p "${home}/.pi/agent"
         chown ${cfg.user} "${home}/.pi/agent"
+      ''}
+      ${lib.optionalString hasAgentsMd ''
+        ln -sf ${agentsMdFile} "${home}/.pi/agent/AGENTS.md"
+        chown -h ${cfg.user} "${home}/.pi/agent/AGENTS.md"
       ''}
       ${lib.optionalString hasModels ''
         ln -sf ${modelsJson} "${home}/.pi/agent/models.json"
@@ -642,6 +667,10 @@ in
         ${lib.optionalString hasPrompts ''
           ln -sfn ${promptsDir} "${home}/.pi/${variantDirName}/prompts"
           chown -h ${cfg.user} "${home}/.pi/${variantDirName}/prompts"
+        ''}
+        ${lib.optionalString hasAgentsMd ''
+          ln -sf ${agentsMdFile} "${home}/.pi/${variantDirName}/AGENTS.md"
+          chown -h ${cfg.user} "${home}/.pi/${variantDirName}/AGENTS.md"
         ''}
         ${lib.optionalString hasExtensions ''
           # Same extensions as the primary dir -- share the whole directory.
