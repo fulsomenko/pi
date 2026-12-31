@@ -56,7 +56,7 @@ const workers = await Promise.all(
         new Promise((resolve, reject) => {
             const child = spawn(process.execPath, [
                 workerPath, chunkFile, sessionFile, String(index), String(ENTRIES), PAYLOAD,
-            ], { stdio: "inherit" });
+            ], { stdio: "inherit", env: { ...process.env, PI_ALLOW_SHARED_SESSION: "1" } });
             child.on("exit", (code) => code === 0 ? resolve() : reject(new Error(`worker ${index} exited ${code}`)));
         }),
     ),
