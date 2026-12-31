@@ -1,20 +1,39 @@
 {
   description = "pi (Earendil coding agent) + local extensions";
 
-  # Single input: pi on the `stable` branch. `flake.lock` will pin the exact
-  # rev on first use. (Deliberately no separate `nixpkgs` input, to avoid
-  # fetching a second nixpkgs onto this tight-disk box; pi carries its own.)
+  # pi on the `stable` branch; flake.lock pins the exact rev. The nixpkgs
+  # input follows pi's own lock node, so no second nixpkgs is fetched.
   inputs.pi.url = "github:earendil-works/pi/stable";
+  inputs.nixpkgs.follows = "pi/nixpkgs";
 
-  outputs = { self, pi }@inputs:
+  outputs = { self, pi, nixpkgs, ... }@inputs:
     let
       system = "x86_64-linux"; # host; pi declares this + aarch64-linux
-      piPkg = pi.packages.${system}.default;
+      pkgs = nixpkgs.legacyPackages.${system};
+      upstreamPiPkg = pi.packages.${system}.default;
+      piPkg = pkgs.stdenvNoCC.mkDerivation {
+        name = "pi-${upstreamPiPkg.version or "0"}-session-guard";
+        dontUnpack = true;
+        buildCommand = ''
+          mkdir -p $out
+          cp -rs ${upstreamPiPkg}/. $out/
+          chmod -R u+w $out
+          pkg=$out/lib/pi/node_modules/@earendil-works/pi-coding-agent
+          rm -rf "$pkg/dist"
+          cp -r ${upstreamPiPkg}/lib/pi/node_modules/@earendil-works/pi-coding-agent/dist "$pkg/dist"
+          chmod -R u+w "$pkg/dist"
+          ${pkgs.nodejs}/bin/node ${./patches/session-guard.mjs} "$pkg/dist/bundle/chunks"
+          rm "$out/bin/pi"
+          sed "s|${upstreamPiPkg}|$out|g" ${upstreamPiPkg}/bin/pi > "$out/bin/pi"
+          chmod +x "$out/bin/pi"
+        '';
+      };
     in
     {
-      # Re-export pi's own app + package outputs into this flake so the usual
-      # entry points work against pi: `nix run .#pi`, `nix build .#pi`, etc.
-      apps.${system} = pi.apps.${system};
+      apps.${system} = {
+        default = { type = "app"; program = "${piPkg}/bin/pi"; };
+        pi = { type = "app"; program = "${piPkg}/bin/pi"; };
+      };
       packages.${system} = {
         default = piPkg;
         pi = piPkg;
