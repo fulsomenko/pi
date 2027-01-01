@@ -15,6 +15,7 @@ const ENGINE_HEALTH: Record<string, string> = {
   "vendor-q80": "http://127.0.0.1:18086/health",
   nemotron: "http://127.0.0.1:18088/health",
   "nemotron-4b": "http://127.0.0.1:18090/health",
+  dory: "http://127.0.0.1:18092/health",
   ollama: "http://127.0.0.1:11437/api/version",
 };
 
@@ -27,6 +28,7 @@ const SUB_PROVIDER: Record<string, string> = {
   "vendor-q80": "llamampere-q80",
   nemotron: "llamampere-nemotron",
   "nemotron-4b": "llamampere-nemotron-4b",
+  dory: "vllm-dory",
 };
 
 const ENGINE_HOST = process.env.ENGINE_HOST || "a-workstation";
@@ -60,6 +62,10 @@ export default function (pi: ExtensionAPI) {
   // Serialize subagent runs: only one engine handoff at a time (the GPU is
   // either/or), and parallel `engine` invocations would race the VRAM gate.
   let chain: Promise<unknown> = Promise.resolve();
+  // Unchained performers on an engine that already holds the card. A
+  // restoring handoff drains these before evacuating -- it must not kill a
+  // parallel performer's engine mid-run.
+  let activePerformers = 0;
 
   // Probe one engine's health via ssh+curl on the GPU box. Returns true only
   // for a real 2xx (the engine CLI's own wait_for accepts 503 mid-load).
@@ -146,14 +152,15 @@ export default function (pi: ExtensionAPI) {
       "switches the GPU engine to the subagent's engine, runs a headless pi on it, then " +
       "switches back to the original engine before returning. Use for mechanical/parallel " +
       "work (boilerplate, lookups, formatting) that should not burn the big model's context. " +
-      "Only one subagent can run at a time (one GPU).",
+      "Runs needing a different engine are serialized (one GPU); runs on the engine already " +
+      "holding the card execute concurrently.",
     parameters: Type.Object({
       task: Type.String({ description: "The full, self-contained task for the subagent (it sees only this text)." }),
       engine: Type.Optional(
         Type.String({
           description:
             "Engine sub to run the performer on: ollama | llama | ampere | vendor-iq4nl | " +
-            "vendor-q80 | nemotron | nemotron-4b (default nemotron-4b).",
+            "vendor-q80 | nemotron | nemotron-4b | dory (default nemotron-4b).",
         }),
       ),
       model: Type.Optional(
@@ -164,57 +171,70 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params: { task: string; engine?: string; model?: string; timeoutSeconds?: number }, signal, _onUpdate, ctx) {
-      const run = async (): Promise<{ content: { type: "text"; text: string }[]; details: Record<string, unknown> }> => {
-        const target = params.engine || "nemotron-4b";
-        if (!(target in SUB_PROVIDER)) {
-          throw new Error(`unknown engine '${target}' (ollama | llama | ampere | vendor-iq4nl | vendor-q80 | nemotron | nemotron-4b)`);
-        }
-        const provider = SUB_PROVIDER[target];
-        const modelId = params.model || defaultModelFor(provider);
-        if (!modelId) {
-          throw new Error(`no model id for provider '${provider}' in models.json; pass \`model\` explicitly`);
-        }
-        const timeoutS = params.timeoutSeconds ?? DEFAULT_SUBAGENT_TIMEOUT_S;
+      const target = params.engine || "nemotron-4b";
+      if (!(target in SUB_PROVIDER)) {
+        throw new Error(`unknown engine '${target}' (ollama | llama | ampere | vendor-iq4nl | vendor-q80 | nemotron | nemotron-4b | dory)`);
+      }
+      const provider = SUB_PROVIDER[target];
+      const modelId = params.model || defaultModelFor(provider);
+      if (!modelId) {
+        throw new Error(`no model id for provider '${provider}' in models.json; pass \`model\` explicitly`);
+      }
+      const timeoutS = params.timeoutSeconds ?? DEFAULT_SUBAGENT_TIMEOUT_S;
 
-        // What is the card serving right now? This is what we hand back after.
-        let holder = await findHolder();
-        // Fallback: the parent session's own provider's engine.
-        if (!holder) {
-          const parentProvider = ctx.model?.provider;
-          const sub = parentProvider
-            ? Object.entries(SUB_PROVIDER).find(([, p]) => p === parentProvider)?.[0]
-            : undefined;
-          holder = sub;
-        }
+      // What is the card serving right now? This is what we hand back after.
+      let holder = await findHolder();
+      // Fallback: the parent session's own provider's engine.
+      if (!holder) {
+        const parentProvider = ctx.model?.provider;
+        const sub = parentProvider
+          ? Object.entries(SUB_PROVIDER).find(([, p]) => p === parentProvider)?.[0]
+          : undefined;
+        holder = sub;
+      }
 
+      const finish = (output: string, switched: boolean) => ({
+        content: [{ type: "text", text: output.trim() || "(subagent produced no output)" }],
+        details: { engine: target, model: modelId, switched, restored: switched ? holder ?? null : null },
+      });
+
+      if (holder === target) {
+        // The card already serves the target: no handoff, no restore. Run
+        // unchained so concurrent subagents overlap -- the engine batches
+        // their requests.
+        activePerformers += 1;
+        try {
+          return finish(await runPerformer(provider, modelId, params.task, timeoutS, signal), false);
+        } finally {
+          activePerformers -= 1;
+        }
+      }
+
+      const run = async () => {
         let switched = false;
-        if (holder !== target) {
-          ctx.ui.notify(`subagent: handing the GPU to '${target}' for the performer (restoring '${holder ?? "?"}' after) ...`, "info");
-          try {
-            await pi.exec("engine", [target], { timeout: ENGINE_CMD_TIMEOUT_MS });
-          } catch (err) {
-            // engine CLI missing / ssh down: proceed on whatever is serving
-            // rather than failing the whole delegation.
-            ctx.ui.notify(`subagent: 'engine ${target}' failed (${err instanceof Error ? err.message : String(err)}); running performer on the current engine`, "warning");
-          }
-          if (!(await waitForUp(target, ctx))) {
-            throw new Error(`engine '${target}' did not serve within ${ENGINE_UP_TIMEOUT_MS / 1000}s`);
-          }
-          switched = true;
+        ctx.ui.notify(`subagent: handing the GPU to '${target}' for the performer (restoring '${holder ?? "?"}' after) ...`, "info");
+        try {
+          await pi.exec("engine", [target], { timeout: ENGINE_CMD_TIMEOUT_MS });
+        } catch (err) {
+          // engine CLI missing / ssh down: proceed on whatever is serving
+          // rather than failing the whole delegation.
+          ctx.ui.notify(`subagent: 'engine ${target}' failed (${err instanceof Error ? err.message : String(err)}); running performer on the current engine`, "warning");
         }
+        if (!(await waitForUp(target, ctx))) {
+          throw new Error(`engine '${target}' did not serve within ${ENGINE_UP_TIMEOUT_MS / 1000}s`);
+        }
+        switched = true;
 
         try {
-          const output = await runPerformer(provider, modelId, params.task, timeoutS, signal);
-          return {
-            content: [{ type: "text", text: output.trim() || "(subagent produced no output)" }],
-            details: { engine: target, model: modelId, switched, restored: switched ? holder ?? null : null },
-          };
+          return finish(await runPerformer(provider, modelId, params.task, timeoutS, signal), true);
         } finally {
           // Always hand the card back -- even on performer failure/abort --
           // so the parent's next provider request finds its engine healthy
           // (engine-switch's self-heal gate would otherwise restart it and
-          // could race the performer).
+          // could race the performer). Drain unchained performers first:
+          // evacuating would kill an engine they are still using.
           if (switched && holder && holder !== target) {
+            while (activePerformers > 0) await sleep(1_000);
             ctx.ui.notify(`subagent: restoring '${holder}' ...`, "info");
             try {
               await pi.exec("engine", [holder], { timeout: ENGINE_CMD_TIMEOUT_MS });
@@ -227,9 +247,9 @@ export default function (pi: ExtensionAPI) {
       };
       // Serialize: chain onto any previous subagent run (both success and
       // failure paths must release the chain).
-      const result = chain.then(run, run);
-      chain = result.catch(() => {});
-      return result;
+      const chained = chain.then(run, run);
+      chain = chained.catch(() => {});
+      return chained;
     },
   });
 }

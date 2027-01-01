@@ -95,6 +95,7 @@ const PROVIDER_ENGINE: Record<string, string> = {
   "llamampere-q80": "vendor-q80",
   "llamampere-nemotron": "nemotron",
   "llamampere-nemotron-4b": "nemotron-4b",
+  "vllm-dory": "dory",
 };
 
 // Reverse map: engine sub -> pi provider name (for redirecting a selection
@@ -111,6 +112,7 @@ const HOLDER_ENGINE: Record<string, string> = {
   "vendor-q80": "vendor-q80",
   nemotron: "nemotron",
   "nemotron-4b": "nemotron-4b",
+  dory: "dory",
   ollama: "ollama",
 };
 
@@ -123,6 +125,7 @@ const ENGINE_HEALTH: Record<string, string> = {
   "vendor-q80": "http://127.0.0.1:18086/health",
   nemotron: "http://127.0.0.1:18088/health",
   "nemotron-4b": "http://127.0.0.1:18090/health",
+  dory: "http://127.0.0.1:18092/health",
   ollama: "http://127.0.0.1:11437/api/version",
 };
 
@@ -137,6 +140,7 @@ const SERVICE_ORDER = [
   "llama-server-vendor-q80",
   "llama-server-nemotron",
   "llama-server-nemotron-4b",
+  "vllm-dory",
 ];
 const SUB_SERVICE_INDEX: Record<string, number> = {
   ollama: 0,
@@ -146,6 +150,7 @@ const SUB_SERVICE_INDEX: Record<string, number> = {
   "vendor-q80": 4,
   nemotron: 5,
   "nemotron-4b": 6,
+  dory: 7,
 };
 
 const ENGINE_HOST = process.env.ENGINE_HOST || "a-workstation";
