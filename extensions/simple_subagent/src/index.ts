@@ -1,13 +1,10 @@
 import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as crypto from "node:crypto";
 
-// Engine health endpoints (DIRECT ports on the GPU box), for live load
-// feedback. Keep in sync with ENGINE_SERVICE in engine.sh and the
-// engine-switch extension's ENGINE_HEALTH.
 const ENGINE_HEALTH: Record<string, string> = {
   llama: "http://127.0.0.1:18080/health",
   ampere: "http://127.0.0.1:18082/health",
@@ -19,7 +16,6 @@ const ENGINE_HEALTH: Record<string, string> = {
   ollama: "http://127.0.0.1:11437/api/version",
 };
 
-// pi provider name per engine sub (inverse of engine-switch's PROVIDER_ENGINE).
 const SUB_PROVIDER: Record<string, string> = {
   ollama: "ollama",
   llama: "llamacpp",
@@ -32,22 +28,19 @@ const SUB_PROVIDER: Record<string, string> = {
 };
 
 const ENGINE_HOST = process.env.ENGINE_HOST || "a-workstation";
-// `engine <sub>` waits up to 120s internally (and its wait_for accepts any
-// HTTP response, so we re-poll for a real 2xx below); leave room.
 const ENGINE_CMD_TIMEOUT_MS = 240_000;
 const ENGINE_UP_TIMEOUT_MS = 300_000;
-const DEFAULT_SUBAGENT_TIMEOUT_S = 600;
+const DEFAULT_SUBAGENT_TIMEOUT_S = 1800;
+const AGENT_DIR = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
+const SESSIONS_DIR = path.join(AGENT_DIR, "sessions");
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-// Read the first model id of a provider from the agent dir's models.json.
-// Lets the tool work without hard-coding model ids (they change with the
-// quant / fork); override with the `model` parameter.
+const shellQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
+
 function defaultModelFor(provider: string): string | undefined {
-  const dir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
   try {
-    const raw = fs.readFileSync(path.join(dir, "models.json"), "utf8");
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(fs.readFileSync(path.join(AGENT_DIR, "models.json"), "utf8"));
     const models = parsed?.providers?.[provider]?.models;
     if (Array.isArray(models) && models.length > 0 && typeof models[0].id === "string") {
       return models[0].id;
@@ -58,8 +51,68 @@ function defaultModelFor(provider: string): string | undefined {
   return undefined;
 }
 
+function findSessionFile(sessionId: string): string | undefined {
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(SESSIONS_DIR);
+  } catch {
+    return undefined;
+  }
+  for (const entry of entries) {
+    const dir = path.join(SESSIONS_DIR, entry);
+    let stat;
+    try {
+      stat = fs.statSync(dir);
+    } catch {
+      continue;
+    }
+    if (!stat.isDirectory()) continue;
+    for (const file of fs.readdirSync(dir)) {
+      if (file.endsWith(".jsonl") && file.includes(sessionId)) {
+        return path.join(dir, file);
+      }
+    }
+  }
+  return undefined;
+}
+
+function extractLastAssistantText(sessionId: string): string {
+  const file = findSessionFile(sessionId);
+  if (!file) return "";
+  let last = "";
+  let lines: string[];
+  try {
+    lines = fs.readFileSync(file, "utf8").split("\n");
+  } catch {
+    return "";
+  }
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let entry: any;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (entry?.type !== "message" || entry?.message?.role !== "assistant") continue;
+    const content = entry.message.content;
+    let text = "";
+    if (typeof content === "string") {
+      text = content;
+    } else if (Array.isArray(content)) {
+      text = content
+        .filter((b: any) => b && b.type === "text" && typeof b.text === "string")
+        .map((b: any) => b.text)
+        .join("\n");
+    }
+    if (text.trim()) last = text;
+  }
+  return last;
+}
+
 export default function (pi: ExtensionAPI) {
-  // Serialize subagent runs: only one engine handoff at a time (the GPU is
+  // Handoff runs are serialized: only one engine switch at a time (the GPU is
   // either/or), and parallel `engine` invocations would race the VRAM gate.
   let chain: Promise<unknown> = Promise.resolve();
   // Unchained performers on an engine that already holds the card. A
@@ -67,8 +120,6 @@ export default function (pi: ExtensionAPI) {
   // parallel performer's engine mid-run.
   let activePerformers = 0;
 
-  // Probe one engine's health via ssh+curl on the GPU box. Returns true only
-  // for a real 2xx (the engine CLI's own wait_for accepts 503 mid-load).
   const probeHealth = async (sub: string): Promise<boolean> => {
     const url = ENGINE_HEALTH[sub];
     if (!url) return false;
@@ -85,8 +136,6 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
-  // Which engine (if any) holds the card right now? Parallel probes; only one
-  // can answer 2xx at a time.
   const findHolder = async (): Promise<string | undefined> => {
     const results = await Promise.all(
       Object.keys(ENGINE_HEALTH).map(async (sub) => ((await probeHealth(sub)) ? sub : undefined)),
@@ -94,14 +143,12 @@ export default function (pi: ExtensionAPI) {
     return results.find((s) => s !== undefined);
   };
 
-  // Poll a target engine until it really serves (2xx) or the deadline passes.
   const waitForUp = async (sub: string, ctx: ExtensionContext): Promise<boolean> => {
     const startedAt = Date.now();
     let lastNotify = 0;
     while (Date.now() - startedAt < ENGINE_UP_TIMEOUT_MS) {
       if (await probeHealth(sub)) return true;
       const secs = Math.round((Date.now() - startedAt) / 1000);
-      // Progress ping every ~20s so a cold load is never silent.
       if (secs - lastNotify >= 20) {
         lastNotify = secs;
         ctx.ui.notify(`subagent: '${sub}' still loading... ${secs}s`, "info");
@@ -111,49 +158,113 @@ export default function (pi: ExtensionAPI) {
     return false;
   };
 
-  // Run the headless performer pi on the given provider/model. Returns its
-  // stdout (or throws with stderr on non-zero exit / timeout / abort).
-  const runPerformer = (
+  const killTmux = async (name: string) => {
+    try {
+      await pi.exec("tmux", ["kill-session", "-t", name], { timeout: 10_000 });
+    } catch {
+      // already gone
+    }
+  };
+
+  // Run the performer as a real interactive pi inside a detached tmux session
+  // (not headless). The operator can attach, watch, and type into it; this
+  // blocks until the subagent's pi exits, then pulls its final answer out of
+  // the persisted session file.
+  const runPerformerTmux = async (
     provider: string,
     modelId: string,
     task: string,
     timeoutS: number,
     signal: AbortSignal | undefined,
-  ): Promise<string> =>
-    new Promise((resolve, reject) => {
-      const args = ["-p", "--no-session", "-ne", "--provider", provider, "--model", modelId, task];
-      const child = spawn("pi", args, { env: process.env, stdio: ["ignore", "pipe", "pipe"] });
-      let stdout = "";
-      let stderr = "";
-      const timer = setTimeout(() => {
-        child.kill("SIGKILL");
-        reject(new Error(`subagent timed out after ${timeoutS}s`));
-      }, timeoutS * 1000);
-      const onAbort = () => child.kill("SIGKILL");
-      signal?.addEventListener("abort", onAbort, { once: true });
-      child.stdout.on("data", (d: Buffer) => { stdout += d; });
-      child.stderr.on("data", (d: Buffer) => { stderr += d; });
-      child.on("error", (err) => { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); reject(err); });
-      child.on("close", (code) => {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-        if (signal?.aborted) reject(new Error("subagent aborted"));
-        else if (code === 0) resolve(stdout);
-        else reject(new Error(`subagent exited with code ${code}: ${stderr.slice(-2000)}`));
+    ctx: ExtensionContext,
+  ): Promise<{ output: string; tmuxName: string; sessionId: string }> => {
+    const sessionId = crypto.randomUUID();
+    const tmuxName = `pi-sub-${sessionId.slice(0, 8)}`;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sub-"));
+    const taskFile = path.join(tmpDir, "task.txt");
+    const wrapper = path.join(tmpDir, "wrapper.sh");
+    fs.writeFileSync(taskFile, task);
+    fs.writeFileSync(
+      wrapper,
+      "#!/bin/sh\n" +
+        `exec pi --provider ${shellQuote(provider)} --model ${shellQuote(modelId)} ` +
+        `--name ${shellQuote(`subagent-${tmuxName}`)} --session-id ${shellQuote(sessionId)} -- ` +
+        `"$(cat ${shellQuote(taskFile)})"\n`,
+    );
+    fs.chmodSync(wrapper, 0o755);
+
+    const cwd = process.cwd();
+    let launch;
+    try {
+      launch = await pi.exec("tmux", ["new-session", "-d", "-s", tmuxName, "-c", cwd, wrapper], {
+        timeout: 30_000,
       });
-    });
+    } catch (err) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      throw err;
+    }
+    if (launch.code !== 0) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      throw new Error(`failed to start tmux session '${tmuxName}': ${launch.stderr.slice(-500)}`);
+    }
+
+    ctx.ui.notify(
+      `subagent '${tmuxName}' is live -- attach with: tmux attach -t ${tmuxName} (detach: Ctrl-b d)`,
+      "info",
+    );
+
+    const startedAt = Date.now();
+    let lastNotify = 0;
+    try {
+      for (;;) {
+        let alive = true;
+        try {
+          const res = await pi.exec("tmux", ["has-session", "-t", tmuxName], { timeout: 10_000 });
+          alive = res.code === 0;
+        } catch {
+          alive = false;
+        }
+        if (!alive) break;
+        if (signal?.aborted) {
+          await killTmux(tmuxName);
+          throw new Error("subagent aborted");
+        }
+        if (Date.now() - startedAt > timeoutS * 1000) {
+          await killTmux(tmuxName);
+          throw new Error(`subagent timed out after ${timeoutS}s`);
+        }
+        const secs = Math.round((Date.now() - startedAt) / 1000);
+        if (secs - lastNotify >= 30) {
+          lastNotify = secs;
+          ctx.ui.notify(`subagent '${tmuxName}' running... ${secs}s (attach: tmux attach -t ${tmuxName})`, "info");
+        }
+        await sleep(2_000);
+      }
+      await sleep(750);
+      let output = extractLastAssistantText(sessionId);
+      if (!output) {
+        await sleep(1_000);
+        output = extractLastAssistantText(sessionId);
+      }
+      return { output, tmuxName, sessionId };
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  };
 
   pi.registerTool({
     name: "subagent",
-    label: "Subagent (engine-switching)",
+    label: "Subagent (interactive, engine-switching)",
     description:
-      "Delegate a self-contained task to a one-shot subagent running on a SMALL/FAST engine " +
-      "(default nemotron-4b) while the main conversation keeps the large model. The tool " +
-      "switches the GPU engine to the subagent's engine, runs a headless pi on it, then " +
-      "switches back to the original engine before returning. Use for mechanical/parallel " +
-      "work (boilerplate, lookups, formatting) that should not burn the big model's context. " +
-      "Runs needing a different engine are serialized (one GPU); runs on the engine already " +
-      "holding the card execute concurrently.",
+      "Delegate a self-contained task to an INTERACTIVE subagent running on a SMALL/FAST engine " +
+      "(default nemotron-4b) while the main conversation keeps the large model. The subagent runs " +
+      "as a real pi in a detached tmux session -- not headless -- so you can attach to it " +
+      "(tmux attach -t <name>), watch it work, and send it messages; detach (Ctrl-b d) to hop back " +
+      "to this agent. The tool switches the GPU engine to the subagent's engine, waits for the " +
+      "subagent to exit, restores the original engine, and returns its final answer. Use for " +
+      "mechanical/parallel work that should not burn the big model's context. Runs needing a " +
+      "different engine are serialized (one GPU); runs on the engine already holding the card " +
+      "execute concurrently.",
     parameters: Type.Object({
       task: Type.String({ description: "The full, self-contained task for the subagent (it sees only this text)." }),
       engine: Type.Optional(
@@ -163,11 +274,9 @@ export default function (pi: ExtensionAPI) {
             "vendor-q80 | nemotron | nemotron-4b | dory (default nemotron-4b).",
         }),
       ),
-      model: Type.Optional(
-        Type.String({ description: "Model id override; default is the first model of the engine's provider." }),
-      ),
+      model: Type.Optional(Type.String({ description: "Model id override; default is the first model of the engine's provider." })),
       timeoutSeconds: Type.Optional(
-        Type.Number({ description: `Kill the performer after this many seconds (default ${DEFAULT_SUBAGENT_TIMEOUT_S}).` }),
+        Type.Number({ description: `Stop the subagent after this many seconds (default ${DEFAULT_SUBAGENT_TIMEOUT_S}).` }),
       ),
     }),
     async execute(_toolCallId, params: { task: string; engine?: string; model?: string; timeoutSeconds?: number }, signal, _onUpdate, ctx) {
@@ -182,9 +291,7 @@ export default function (pi: ExtensionAPI) {
       }
       const timeoutS = params.timeoutSeconds ?? DEFAULT_SUBAGENT_TIMEOUT_S;
 
-      // What is the card serving right now? This is what we hand back after.
       let holder = await findHolder();
-      // Fallback: the parent session's own provider's engine.
       if (!holder) {
         const parentProvider = ctx.model?.provider;
         const sub = parentProvider
@@ -193,18 +300,31 @@ export default function (pi: ExtensionAPI) {
         holder = sub;
       }
 
-      const finish = (output: string, switched: boolean) => ({
-        content: [{ type: "text", text: output.trim() || "(subagent produced no output)" }],
-        details: { engine: target, model: modelId, switched, restored: switched ? holder ?? null : null },
+      const finish = (output: string, switched: boolean, tmuxName: string, sessionId: string) => ({
+        content: [
+          {
+            type: "text",
+            text:
+              output.trim() ||
+              "(subagent produced no output -- attach with: tmux attach -t " + tmuxName + ")",
+          },
+        ],
+        details: {
+          engine: target,
+          model: modelId,
+          switched,
+          restored: switched ? holder ?? null : null,
+          tmuxSession: tmuxName,
+          sessionId,
+          attach: `tmux attach -t ${tmuxName}`,
+        },
       });
 
       if (holder === target) {
-        // The card already serves the target: no handoff, no restore. Run
-        // unchained so concurrent subagents overlap -- the engine batches
-        // their requests.
         activePerformers += 1;
         try {
-          return finish(await runPerformer(provider, modelId, params.task, timeoutS, signal), false);
+          const { output, tmuxName, sessionId } = await runPerformerTmux(provider, modelId, params.task, timeoutS, signal, ctx);
+          return finish(output, false, tmuxName, sessionId);
         } finally {
           activePerformers -= 1;
         }
@@ -216,8 +336,6 @@ export default function (pi: ExtensionAPI) {
         try {
           await pi.exec("engine", [target], { timeout: ENGINE_CMD_TIMEOUT_MS });
         } catch (err) {
-          // engine CLI missing / ssh down: proceed on whatever is serving
-          // rather than failing the whole delegation.
           ctx.ui.notify(`subagent: 'engine ${target}' failed (${err instanceof Error ? err.message : String(err)}); running performer on the current engine`, "warning");
         }
         if (!(await waitForUp(target, ctx))) {
@@ -226,13 +344,9 @@ export default function (pi: ExtensionAPI) {
         switched = true;
 
         try {
-          return finish(await runPerformer(provider, modelId, params.task, timeoutS, signal), true);
+          const { output, tmuxName, sessionId } = await runPerformerTmux(provider, modelId, params.task, timeoutS, signal, ctx);
+          return finish(output, true, tmuxName, sessionId);
         } finally {
-          // Always hand the card back -- even on performer failure/abort --
-          // so the parent's next provider request finds its engine healthy
-          // (engine-switch's self-heal gate would otherwise restart it and
-          // could race the performer). Drain unchained performers first:
-          // evacuating would kill an engine they are still using.
           if (switched && holder && holder !== target) {
             while (activePerformers > 0) await sleep(1_000);
             ctx.ui.notify(`subagent: restoring '${holder}' ...`, "info");
@@ -245,8 +359,6 @@ export default function (pi: ExtensionAPI) {
           }
         }
       };
-      // Serialize: chain onto any previous subagent run (both success and
-      // failure paths must release the chain).
       const chained = chain.then(run, run);
       chain = chained.catch(() => {});
       return chained;
