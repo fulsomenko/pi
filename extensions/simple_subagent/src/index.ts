@@ -135,13 +135,31 @@ function extractLastAssistantText(sessionId: string): string {
 }
 
 export default function (pi: ExtensionAPI) {
-  // Handoff runs are serialized: only one engine switch at a time (the GPU is
-  // either/or), and parallel `engine` invocations would race the VRAM gate.
-  let chain: Promise<unknown> = Promise.resolve();
-  // Unchained performers on an engine that already holds the card. A
-  // restoring handoff drains these before evacuating -- it must not kill a
-  // parallel performer's engine mid-run.
+  // Performers on the engine already holding the card. A restoring handoff
+  // drains these before evacuating -- it must not kill a parallel performer's
+  // engine mid-run.
   let activePerformers = 0;
+
+  // A handoff session holds one engine loaded for a group of performers. The
+  // first performer to target an engine triggers the evacuate->load; later
+  // performers for the same engine join the loaded engine instead of racing a
+  // second switch, and the last one out triggers the restore. Performers on a
+  // joined engine run concurrently -- the serving engine batches them -- so
+  // several small-model subagents share one GPU load. Sessions for different
+  // engines never overlap: the GPU is either/or and `engine` invocations would
+  // race the VRAM gate.
+  interface HandoffSession {
+    target: string;
+    holder: string | undefined;
+    users: number;
+    waiting: number;
+    ready: Promise<void>;
+    failure: Error | null;
+    closed: boolean;
+    done: Promise<void>;
+    resolveDone: () => void;
+  }
+  let session: HandoffSession | null = null;
 
   const probeHealth = async (sub: string): Promise<boolean> => {
     const url = ENGINE_HEALTH[sub];
@@ -179,6 +197,106 @@ export default function (pi: ExtensionAPI) {
       await sleep(2_000);
     }
     return false;
+  };
+
+  // Join the open session for `target` or open a new one, waiting out any
+  // session for a different engine first (the GPU hosts one engine at a time).
+  // Resolves once the engine is up and the caller counts as a user.
+  const acquireSession = async (
+    target: string,
+    holder: string | undefined,
+    ctx: ExtensionContext,
+  ): Promise<HandoffSession> => {
+    for (;;) {
+      if (!session) {
+        let resolveReady!: () => void;
+        let rejectReady!: (e: Error) => void;
+        let resolveDone!: () => void;
+        const ready = new Promise<void>((res, rej) => {
+          resolveReady = res;
+          rejectReady = rej;
+        });
+        const done = new Promise<void>((res) => {
+          resolveDone = res;
+        });
+        const s: HandoffSession = {
+          target,
+          holder,
+          users: 0,
+          waiting: 1,
+          ready,
+          failure: null,
+          closed: false,
+          done,
+          resolveDone,
+        };
+        ready.catch(() => {});
+        session = s;
+        ctx.ui.notify(
+          `subagent: handing the GPU to '${target}' for the performer(s) (restoring '${holder ?? "?"}' after) ...`,
+          "info",
+        );
+        pi.exec("engine", [target], { timeout: ENGINE_CMD_TIMEOUT_MS })
+          .then(async () => {
+            if (!(await waitForUp(target, ctx))) {
+              throw new Error(`engine '${target}' did not serve within ${ENGINE_UP_TIMEOUT_MS / 1000}s`);
+            }
+          })
+          .then(() => {
+            s.waiting--;
+            s.users++;
+            resolveReady();
+          })
+          .catch((err: unknown) => {
+            s.failure = err instanceof Error ? err : new Error(String(err));
+            s.waiting--;
+            rejectReady(s.failure);
+            if (session === s) session = null;
+            resolveDone();
+          });
+        await ready;
+        return s;
+      }
+      if (session.target === target && !session.closed) {
+        session.waiting++;
+        try {
+          await session.ready;
+          session.waiting--;
+          session.users++;
+          return session;
+        } catch (err) {
+          session.waiting--;
+          throw err;
+        }
+      }
+      await session.done;
+    }
+  };
+
+  // Drop this performer's claim on the session. The last performer out closes
+  // the session and restores the original engine once no performers are left.
+  const releaseSession = async (s: HandoffSession, ctx: ExtensionContext): Promise<void> => {
+    s.users--;
+    if (s.users > 0 || s.waiting > 0 || s.closed) return;
+    s.closed = true;
+    try {
+      if (s.holder && s.holder !== s.target) {
+        while (activePerformers > 0) await sleep(1_000);
+        ctx.ui.notify(`subagent: restoring '${s.holder}' ...`, "info");
+        try {
+          await pi.exec("engine", [s.holder], { timeout: ENGINE_CMD_TIMEOUT_MS });
+          await waitForUp(s.holder, ctx);
+        } catch (err) {
+          ctx.ui.notify(
+            `subagent: restore of '${s.holder}' failed (${err instanceof Error ? err.message : String(err)}); the engine-switch health gate will self-heal it on the next message`,
+            "warning",
+          );
+        }
+      }
+    } finally {
+      if (session === s) session = null;
+      s.resolveDone();
+    }
   };
 
   const killTmux = async (name: string) => {
@@ -290,9 +408,9 @@ export default function (pi: ExtensionAPI) {
       "(tmux attach -t <name>), watch it work, and send it messages; detach (Ctrl-b d) to hop back " +
       "to this agent. The tool switches the GPU engine to the subagent's engine, waits for the " +
       "subagent to exit, restores the original engine, and returns its final answer. Use for " +
-      "mechanical/parallel work that should not burn the big model's context. Runs needing a " +
-      "different engine are serialized (one GPU); runs on the engine already holding the card " +
-      "execute concurrently.",
+      "mechanical/parallel work that should not burn the big model's context. Subagents on the " +
+      "same engine share one GPU handoff and run concurrently (the serving engine batches them); " +
+      "subagents on different engines are serialized (one GPU).",
     parameters: Type.Object({
       task: Type.String({ description: "The full, self-contained task for the subagent (it sees only this text)." }),
       engine: Type.Optional(
@@ -331,7 +449,7 @@ export default function (pi: ExtensionAPI) {
       const finish = (output: string, switched: boolean, tmuxName: string, sessionId: string) => ({
         content: [
           {
-            type: "text",
+            type: "text" as const,
             text:
               output.trim() ||
               "(subagent produced no output -- attach with: tmux attach -t " + tmuxName + ")",
@@ -359,38 +477,13 @@ export default function (pi: ExtensionAPI) {
         }
       }
 
-      const run = async () => {
-        let switched = false;
-        ctx.ui.notify(`subagent: handing the GPU to '${target}' for the performer (restoring '${holder ?? "?"}' after) ...`, "info");
-        try {
-          await pi.exec("engine", [target], { timeout: ENGINE_CMD_TIMEOUT_MS });
-        } catch (err) {
-          ctx.ui.notify(`subagent: 'engine ${target}' failed (${err instanceof Error ? err.message : String(err)}); running performer on the current engine`, "warning");
-        }
-        if (!(await waitForUp(target, ctx))) {
-          throw new Error(`engine '${target}' did not serve within ${ENGINE_UP_TIMEOUT_MS / 1000}s`);
-        }
-        switched = true;
-
-        try {
-          const { output, tmuxName, sessionId } = await runPerformerTmux(provider, modelId, params.task, timeoutS, signal, ctx);
-          return finish(output, true, tmuxName, sessionId);
-        } finally {
-          if (switched && holder && holder !== target) {
-            while (activePerformers > 0) await sleep(1_000);
-            ctx.ui.notify(`subagent: restoring '${holder}' ...`, "info");
-            try {
-              await pi.exec("engine", [holder], { timeout: ENGINE_CMD_TIMEOUT_MS });
-              await waitForUp(holder, ctx);
-            } catch (err) {
-              ctx.ui.notify(`subagent: restore of '${holder}' failed (${err instanceof Error ? err.message : String(err)}); the engine-switch health gate will self-heal it on the next message`, "warning");
-            }
-          }
-        }
-      };
-      const chained = chain.then(run, run);
-      chain = chained.catch(() => {});
-      return chained;
+      const s = await acquireSession(target, holder, ctx);
+      try {
+        const { output, tmuxName, sessionId } = await runPerformerTmux(provider, modelId, params.task, timeoutS, signal, ctx);
+        return finish(output, true, tmuxName, sessionId);
+      } finally {
+        await releaseSession(s, ctx);
+      }
     },
   });
 }
