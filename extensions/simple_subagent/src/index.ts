@@ -76,36 +76,59 @@ function findSessionFile(sessionId: string): string | undefined {
   return undefined;
 }
 
-function extractLastAssistantText(sessionId: string): string {
+function readSessionEntries(sessionId: string): any[] {
   const file = findSessionFile(sessionId);
-  if (!file) return "";
-  let last = "";
+  if (!file) return [];
   let lines: string[];
   try {
     lines = fs.readFileSync(file, "utf8").split("\n");
   } catch {
-    return "";
+    return [];
   }
+  const entries: any[] = [];
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    let entry: any;
     try {
-      entry = JSON.parse(trimmed);
+      entries.push(JSON.parse(trimmed));
     } catch {
       continue;
     }
+  }
+  return entries;
+}
+
+// The agent loop only emits stopReason "stop" when it will not continue; any
+// other terminal value (toolUse/length/error/aborted) means more work or a
+// failure. A settled session file is the completion signal for a performer pi
+// that stays interactive and therefore never exits on its own.
+function isSessionSettled(sessionId: string): boolean {
+  const entries = readSessionEntries(sessionId);
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
     if (entry?.type !== "message" || entry?.message?.role !== "assistant") continue;
-    const content = entry.message.content;
-    let text = "";
-    if (typeof content === "string") {
-      text = content;
-    } else if (Array.isArray(content)) {
-      text = content
-        .filter((b: any) => b && b.type === "text" && typeof b.text === "string")
-        .map((b: any) => b.text)
-        .join("\n");
-    }
+    return entry.message.stopReason === "stop";
+  }
+  return false;
+}
+
+function assistantText(message: any): string {
+  const content = message?.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .filter((b: any) => b && b.type === "text" && typeof b.text === "string")
+      .map((b: any) => b.text)
+      .join("\n");
+  }
+  return "";
+}
+
+function extractLastAssistantText(sessionId: string): string {
+  let last = "";
+  for (const entry of readSessionEntries(sessionId)) {
+    if (entry?.type !== "message" || entry?.message?.role !== "assistant") continue;
+    const text = assistantText(entry.message);
     if (text.trim()) last = text;
   }
   return last;
@@ -225,6 +248,7 @@ export default function (pi: ExtensionAPI) {
           alive = false;
         }
         if (!alive) break;
+        if (isSessionSettled(sessionId)) break;
         if (signal?.aborted) {
           await killTmux(tmuxName);
           throw new Error("subagent aborted");
@@ -240,6 +264,10 @@ export default function (pi: ExtensionAPI) {
         }
         await sleep(2_000);
       }
+      // The performer pi stays interactive, so a settled session file means the
+      // work is done but the process is still live; retire it so the engine can
+      // be handed back.
+      await killTmux(tmuxName);
       await sleep(750);
       let output = extractLastAssistantText(sessionId);
       if (!output) {
@@ -317,6 +345,7 @@ export default function (pi: ExtensionAPI) {
           tmuxSession: tmuxName,
           sessionId,
           attach: `tmux attach -t ${tmuxName}`,
+          sessionFile: findSessionFile(sessionId) ?? null,
         },
       });
 
