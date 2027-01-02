@@ -1,7 +1,7 @@
 import { pathToFileURL } from "node:url";
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
-import { mkdtempSync, rmSync, cpSync, symlinkSync } from "node:fs";
+import { mkdtempSync, rmSync, cpSync, symlinkSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 
 const [pkgRoot, extIndexArg] = process.argv.slice(2);
@@ -40,6 +40,7 @@ const SUB_BY_PORT = {
 };
 
 const execLog = [];
+const tasksBySession = new Map();
 const enginesUp = new Set(["vendor-q80"]);
 let engineGate = null;
 let releaseEngine = null;
@@ -59,6 +60,13 @@ const mockPi = {
             if (engineGate) await engineGate;
             enginesUp.clear();
             enginesUp.add(args[0]);
+            return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd === "tmux" && args[0] === "new-session") {
+            const wrapperPath = args[args.length - 1];
+            try {
+                tasksBySession.set(args[3], readFileSync(join(dirname(wrapperPath), "task.txt"), "utf8"));
+            } catch {}
             return { code: 0, stdout: "", stderr: "" };
         }
         if (cmd === "tmux" && args[0] === "has-session") {
@@ -86,9 +94,8 @@ engineGate = new Promise((res) => {
     releaseEngine = res;
 });
 
-const base = { task: "test task", model: "dory-test" };
-const pA = registeredTool.execute("idA", { ...base, engine: "dory" }, undefined, undefined, mockCtx);
-const pB = registeredTool.execute("idB", { ...base, engine: "dory" }, undefined, undefined, mockCtx);
+const pA = registeredTool.execute("idA", { task: "task-alpha: summarize the logs", model: "dory-test", engine: "dory" }, undefined, undefined, mockCtx);
+const pB = registeredTool.execute("idB", { task: "task-beta: count the files", model: "dory-test", engine: "dory" }, undefined, undefined, mockCtx);
 
 await new Promise((r) => setTimeout(r, 200));
 releaseEngine();
@@ -102,6 +109,7 @@ const newSessions = execLog.filter((c) => c.startsWith("tmux new-session")).leng
 
 console.log("engine calls:", JSON.stringify(engineCalls));
 console.log("performers started:", newSessions);
+console.log("tasks delivered:", JSON.stringify([...tasksBySession.values()]));
 
 let ok = true;
 if (dorySwitches !== 1) {
@@ -118,6 +126,11 @@ if (newSessions !== 2) {
 }
 if (!resA || !resB || !Array.isArray(resA.content) || !Array.isArray(resB.content)) {
     console.error("FAIL: a subagent did not return a well-formed result");
+    ok = false;
+}
+const delivered = new Set(tasksBySession.values());
+if (delivered.size !== 2 || !delivered.has("task-alpha: summarize the logs") || !delivered.has("task-beta: count the files")) {
+    console.error(`FAIL: expected both distinct tasks delivered, got ${JSON.stringify([...delivered])}`);
     ok = false;
 }
 
