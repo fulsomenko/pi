@@ -79,8 +79,9 @@ const mockPi = {
     },
 };
 
+const notifications = [];
 const mockCtx = {
-    ui: { notify: () => {} },
+    ui: { notify: (msg) => notifications.push(msg) },
     model: { provider: "llamampere-q80" },
 };
 
@@ -133,6 +134,16 @@ if (delivered.size !== 2 || !delivered.has("task-alpha: summarize the logs") || 
     console.error(`FAIL: expected both distinct tasks delivered, got ${JSON.stringify([...delivered])}`);
     ok = false;
 }
+
+const newSessionIdx = execLog.map((c, i) => (c.startsWith("tmux new-session") ? i : -1)).filter((i) => i >= 0);
+const restoreIdx = execLog.indexOf("engine vendor-q80");
+if (restoreIdx < 0 || newSessionIdx.length !== 2 || newSessionIdx.some((i) => i > restoreIdx)) {
+    console.error(`FAIL: restore must come after both workers start (restoreIdx=${restoreIdx}, newSessions=${JSON.stringify(newSessionIdx)})`);
+    ok = false;
+}
+
+console.log("\noperator notifications, in order:");
+for (const n of notifications) console.log("  -", n);
 
 try {
     rmSync(process.env.PI_CODING_AGENT_DIR, { recursive: true, force: true });
