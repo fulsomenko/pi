@@ -134,6 +134,8 @@ function extractLastAssistantText(sessionId: string): string {
   return last;
 }
 
+type PerformerStatus = "completed" | "timedOut" | "aborted" | "crashed";
+
 export default function (pi: ExtensionAPI) {
   // Performers on the engine already holding the card. A restoring handoff
   // drains these before evacuating -- it must not kill a parallel performer's
@@ -318,7 +320,7 @@ export default function (pi: ExtensionAPI) {
     timeoutS: number,
     signal: AbortSignal | undefined,
     ctx: ExtensionContext,
-  ): Promise<{ output: string; tmuxName: string; sessionId: string }> => {
+  ): Promise<{ output: string; tmuxName: string; sessionId: string; status: PerformerStatus; detail: string }> => {
     const sessionId = crypto.randomUUID();
     const tmuxName = `pi-sub-${sessionId.slice(0, 8)}`;
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sub-"));
@@ -356,6 +358,8 @@ export default function (pi: ExtensionAPI) {
 
     const startedAt = Date.now();
     let lastNotify = 0;
+    let status: PerformerStatus = "completed";
+    let detail = "";
     try {
       for (;;) {
         let alive = true;
@@ -365,15 +369,23 @@ export default function (pi: ExtensionAPI) {
         } catch {
           alive = false;
         }
-        if (!alive) break;
+        if (!alive) {
+          status = "crashed";
+          detail = "the performer process exited before its session settled";
+          break;
+        }
         if (isSessionSettled(sessionId)) break;
         if (signal?.aborted) {
+          status = "aborted";
+          detail = "aborted before completion";
           await killTmux(tmuxName);
-          throw new Error("subagent aborted");
+          break;
         }
         if (Date.now() - startedAt > timeoutS * 1000) {
+          status = "timedOut";
+          detail = `timed out after ${timeoutS}s`;
           await killTmux(tmuxName);
-          throw new Error(`subagent timed out after ${timeoutS}s`);
+          break;
         }
         const secs = Math.round((Date.now() - startedAt) / 1000);
         if (secs - lastNotify >= 30) {
@@ -392,7 +404,7 @@ export default function (pi: ExtensionAPI) {
         await sleep(1_000);
         output = extractLastAssistantText(sessionId);
       }
-      return { output, tmuxName, sessionId };
+      return { output, tmuxName, sessionId, status, detail };
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -446,32 +458,50 @@ export default function (pi: ExtensionAPI) {
         holder = sub;
       }
 
-      const finish = (output: string, switched: boolean, tmuxName: string, sessionId: string) => ({
-        content: [
-          {
-            type: "text" as const,
-            text:
-              output.trim() ||
-              "(subagent produced no output -- attach with: tmux attach -t " + tmuxName + ")",
+      const finish = (
+        performer: { output: string; tmuxName: string; sessionId: string; status: PerformerStatus; detail: string },
+        switched: boolean,
+      ) => {
+        const { output, tmuxName, sessionId, status, detail } = performer;
+        const sessionFile = findSessionFile(sessionId) ?? null;
+        const text =
+          status === "completed"
+            ? output.trim() || `(subagent produced no output -- attach with: tmux attach -t ${tmuxName})`
+            : [
+                `subagent stopped -- ${detail}.`,
+                "Execution stopped here. Last captured output:",
+                output.trim() || "(none)",
+                "",
+                `Full transcript: ${sessionFile ?? "unavailable"}`,
+                "The performer's tmux session was retired so the engine could be handed back; re-run with a larger timeoutSeconds, or read the transcript to see how far it got.",
+              ].join("\n");
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text,
+            },
+          ],
+          details: {
+            engine: target,
+            model: modelId,
+            switched,
+            restored: switched ? holder ?? null : null,
+            tmuxSession: tmuxName,
+            sessionId,
+            status,
+            detail,
+            attach: `tmux attach -t ${tmuxName}`,
+            sessionFile,
           },
-        ],
-        details: {
-          engine: target,
-          model: modelId,
-          switched,
-          restored: switched ? holder ?? null : null,
-          tmuxSession: tmuxName,
-          sessionId,
-          attach: `tmux attach -t ${tmuxName}`,
-          sessionFile: findSessionFile(sessionId) ?? null,
-        },
-      });
+        };
+      };
 
       if (holder === target) {
         activePerformers += 1;
         try {
-          const { output, tmuxName, sessionId } = await runPerformerTmux(provider, modelId, params.task, timeoutS, signal, ctx);
-          return finish(output, false, tmuxName, sessionId);
+          const performer = await runPerformerTmux(provider, modelId, params.task, timeoutS, signal, ctx);
+          return finish(performer, false);
         } finally {
           activePerformers -= 1;
         }
@@ -479,8 +509,8 @@ export default function (pi: ExtensionAPI) {
 
       const s = await acquireSession(target, holder, ctx);
       try {
-        const { output, tmuxName, sessionId } = await runPerformerTmux(provider, modelId, params.task, timeoutS, signal, ctx);
-        return finish(output, true, tmuxName, sessionId);
+        const performer = await runPerformerTmux(provider, modelId, params.task, timeoutS, signal, ctx);
+        return finish(performer, true);
       } finally {
         await releaseSession(s, ctx);
       }
